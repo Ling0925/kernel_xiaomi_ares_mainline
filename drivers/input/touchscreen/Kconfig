@@ -791,6 +791,16 @@ config TOUCHSCREEN_PENMOUNT
 	  To compile this driver as a module, choose M here: the
 	  module will be called penmount.
 
+config TOUCHSCREEN_FOCALTECH_SPI_ARES
+	bool "FocalTech FT3658U SPI touchscreen (Xiaomi ares)"
+	depends on SPI_MASTER
+	help
+	  Minimal SPI driver for the FocalTech panel on Xiaomi Redmi
+	  K40 Gaming (ares). Uses the vendor SPI framing and polls
+	  for reports; reset is toggled via the MTK GPIO block.
+
+	  Say Y if you are bringing up mainline on this device.
+
 config TOUCHSCREEN_EDT_FT5X06
 	tristate "EDT FocalTech FT5x06 I2C Touchscreen support"
 	depends on I2C

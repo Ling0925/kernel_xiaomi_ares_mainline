@@ -89,4 +89,13 @@ config MTK_SOCINFO
 	  information about the SoC to the userspace including the
 	  manufacturer name, marketing name and soc name.
 
+config MTK_ARES_BOOT_REASON
+	bool "Xiaomi Ares bootloader SRAM reason lifecycle"
+	depends on ARM64 && ARCH_MEDIATEK && OF && PROC_FS && !CPU_BIG_ENDIAN
+	help
+	  Save the previous Ares bootloader SRAM record in a root-only proc
+	  file, initialize a new Linux record early, and record kernel panic
+	  reasons. The inherited record may originate from an older expdb dump.
+	  This does not mark A/B success or change restart handling.
+
 endmenu

@@ -935,6 +935,17 @@ config REGULATOR_MT6359
 	  This driver supports the control of different power rails of device
 	  through regulator interface.
 
+config REGULATOR_ARES_MT6893_VUSB_FW
+	tristate "Ares MT6893 firmware-initialized VUSB regulator"
+	depends on ARCH_MEDIATEK
+	depends on OF
+	help
+	  Say Y here to expose only the MT6359P VUSB rail on Xiaomi Ares.
+	  The driver adopts the firmware-initialized MT6885 ARB_V3 PMIF SWINF2
+	  path selected by the bound mt-pmic-pwrap driver;
+	  it does not initialize PMIC_WRAP or register any other PMIC rail.
+	  It fails closed when the firmware-owned transport is unavailable.
+
 config REGULATOR_MT6360
 	tristate "MT6360 SubPMIC Regulator"
 	depends on MFD_MT6360

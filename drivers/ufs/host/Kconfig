@@ -74,7 +74,8 @@ config SCSI_UFS_MEDIATEK
 	depends on SCSI_UFSHCD_PLATFORM && ARCH_MEDIATEK
 	depends on PM
 	depends on RESET_CONTROLLER
-	select PHY_MTK_UFS
+	# The Ares r13 diagnostic deliberately has no Linux UFS-PHY node.
+	# Keep PHY_MTK_UFS optional; absent M-PHY is accepted by this driver.
 	select RESET_TI_SYSCON
 	help
 	  This selects the Mediatek specific additions to UFSHCD platform driver.

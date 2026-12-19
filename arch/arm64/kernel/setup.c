@@ -32,8 +32,11 @@
 #include <linux/sched/task.h>
 #include <linux/scs.h>
 #include <linux/mm.h>
+#include <linux/io.h>
 
 #include <asm/acpi.h>
+#include <asm/early_ioremap.h>
+#include <asm/ares_breadcrumb.h>
 #include <asm/fixmap.h>
 #include <asm/cpu.h>
 #include <asm/cputype.h>
@@ -276,6 +279,40 @@ u64 __cpu_logical_map[NR_CPUS] = { [0 ... NR_CPUS-1] = INVALID_HWID };
 u64 cpu_logical_map(unsigned int cpu)
 {
 	return __cpu_logical_map[cpu];
+}
+
+noinline __no_sanitize_address __no_stack_protector
+void ares_breadcrumb_write_late(unsigned int slot, u32 stage)
+{
+	void *mapping;
+	u32 *record;
+	unsigned long start, end;
+
+	if (!ares_breadcrumb_slot_stage_allowed(slot, stage))
+		return;
+
+	mapping = memremap(ARES_BC_PAGE_PA, PAGE_SIZE, MEMREMAP_WB);
+	if (!mapping)
+		return;
+
+	record = (u32 *)((u8 *)mapping + ARES_BC_DATA_OFF +
+			slot * ARES_BC_STRIDE);
+	start = (unsigned long)record;
+	end = start + 4 * sizeof(*record);
+
+	/* Slab, vmalloc, IRQ, and scheduler setup precede all late calls. */
+	WRITE_ONCE(record[1], stage);
+	WRITE_ONCE(record[2], ~stage);
+	WRITE_ONCE(record[3], ARES_BC_MAGIC ^ stage);
+	barrier();
+	dcache_clean_inval_poc(start, end);
+	barrier();
+
+	WRITE_ONCE(record[0], ARES_BC_MAGIC);
+	barrier();
+	dcache_clean_inval_poc(start, end);
+
+	memunmap(mapping);
 }
 
 void __init __no_sanitize_address setup_arch(char **cmdline_p)

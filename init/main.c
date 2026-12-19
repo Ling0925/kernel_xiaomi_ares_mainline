@@ -1003,7 +1003,6 @@ void start_kernel(void)
 	if (panic_later)
 		panic("Too many boot %s vars at `%s'", panic_later,
 		      panic_param);
-
 	lockdep_init();
 
 	/*

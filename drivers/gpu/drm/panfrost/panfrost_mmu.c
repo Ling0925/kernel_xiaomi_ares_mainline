@@ -338,7 +338,7 @@ void panfrost_mmu_reset(struct panfrost_device *pfdev)
 
 	spin_lock(&pfdev->as_lock);
 
-	pfdev->as_alloc_mask = 0;
+	pfdev->as_alloc_mask = pfdev->as_reserved_mask;
 	pfdev->as_faulty_mask = 0;
 
 	list_for_each_entry_safe(mmu, mmu_tmp, &pfdev->as_lru_list, list) {
@@ -810,6 +810,8 @@ static irqreturn_t panfrost_mmu_irq_handler(int irq, void *data)
 
 	if (!mmu_read(pfdev, MMU_INT_STAT))
 		return IRQ_NONE;
+	if (pfdev->wa && (mmu_read(pfdev, MMU_INT_STAT) & (BIT(0) | BIT(16))))
+		WRITE_ONCE(pfdev->hw_state, PANFROST_HW_FAULT);
 
 	mmu_write(pfdev, MMU_INT_MASK, 0);
 	return IRQ_WAKE_THREAD;
@@ -910,6 +912,8 @@ int panfrost_mmu_init(struct panfrost_device *pfdev)
 		dev_err(pfdev->dev, "failed to request mmu irq");
 		return err;
 	}
+
+	panfrost_mmu_reset(pfdev);
 
 	return 0;
 }

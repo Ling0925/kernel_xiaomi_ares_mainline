@@ -426,9 +426,20 @@ static int mt6360_regulator_probe(struct platform_device *pdev)
 
 	for (i = 0; i < ARRAY_SIZE(mt6360_regulator_descs); i++) {
 		const struct mt6360_regulator_desc *rdesc = mt6360_regulator_descs + i;
+		struct regulator_desc *desc;
 		struct regulator_dev *rdev;
+		struct device_node *regulators;
 
-		rdev = devm_regulator_register(&pdev->dev, &rdesc->desc, &config);
+		desc = devm_kmemdup(&pdev->dev, &rdesc->desc, sizeof(*desc), GFP_KERNEL);
+		if (!desc)
+			return -ENOMEM;
+		/* The MFD binding names this node "regulators"; retain legacy DTs. */
+		regulators = of_get_child_by_name(config.dev->of_node, "regulators");
+		if (regulators) {
+			desc->regulators_node = "regulators";
+			of_node_put(regulators);
+		}
+		rdev = devm_regulator_register(&pdev->dev, desc, &config);
 		if (IS_ERR(rdev)) {
 			dev_err(&pdev->dev, "Failed to register  %d regulator\n", i);
 			return PTR_ERR(rdev);

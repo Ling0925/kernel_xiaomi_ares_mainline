@@ -29,6 +29,7 @@ struct mt_regulator_init_data {
 struct mt6315_chip {
 	struct device *dev;
 	struct regmap *regmap;
+	bool ares_gpu;
 };
 
 #define MT_BUCK(_name, _bid, _vsel)				\
@@ -205,6 +206,9 @@ static const struct regmap_config mt6315_regmap_config = {
 
 static const struct of_device_id mt6315_of_match[] = {
 	{
+		.compatible = "xiaomi,ares-mt6315-gpu",
+	},
+	{
 		.compatible = "mediatek,mt6315-regulator",
 	}, {
 		/* sentinel */
@@ -220,7 +224,13 @@ static int mt6315_regulator_probe(struct spmi_device *pdev)
 	struct mt_regulator_init_data *init_data;
 	struct regulator_config config = {};
 	struct regulator_dev *rdev;
+	struct mt6315_regulator_info *gpu_info;
+	bool ares_gpu = of_device_is_compatible(dev->of_node,
+					      "xiaomi,ares-mt6315-gpu");
 	int i;
+
+	if (ares_gpu && pdev->usid != MT6315_SP)
+		return -ENODEV;
 
 	regmap = devm_regmap_init_spmi_ext(pdev, &mt6315_regmap_config);
 	if (IS_ERR(regmap))
@@ -252,10 +262,22 @@ static int mt6315_regulator_probe(struct spmi_device *pdev)
 
 	chip->dev = dev;
 	chip->regmap = regmap;
+	chip->ares_gpu = ares_gpu;
 	dev_set_drvdata(dev, chip);
 
 	config.dev = dev;
 	config.regmap = regmap;
+	if (ares_gpu) {
+		gpu_info = devm_kmemdup(dev, &mt6315_regulators[MT6315_VBUCK1],
+					 sizeof(*gpu_info), GFP_KERNEL);
+		if (!gpu_info)
+			return -ENOMEM;
+		gpu_info->desc.supply_name = "vsram";
+		gpu_info->desc.enable_time = 240;
+		config.driver_data = init_data;
+		rdev = devm_regulator_register(dev, &gpu_info->desc, &config);
+		return PTR_ERR_OR_ZERO(rdev);
+	}
 	for (i = MT6315_VBUCK1; i < MT6315_VBUCK_MAX; i++) {
 		config.driver_data = init_data;
 		rdev = devm_regulator_register(dev, &mt6315_regulators[i].desc, &config);
@@ -273,6 +295,9 @@ static void mt6315_regulator_shutdown(struct spmi_device *pdev)
 {
 	struct mt6315_chip *chip = dev_get_drvdata(&pdev->dev);
 	int ret = 0;
+
+	if (chip->ares_gpu)
+		return;
 
 	ret |= regmap_write(chip->regmap, MT6315_TOP_TMA_KEY_H, PROTECTION_KEY_H);
 	ret |= regmap_write(chip->regmap, MT6315_TOP_TMA_KEY, PROTECTION_KEY);

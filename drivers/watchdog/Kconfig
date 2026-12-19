@@ -926,6 +926,16 @@ config MEDIATEK_WATCHDOG
 	  To compile this driver as a module, choose M here: the
 	  module will be called mtk_wdt.
 
+config ARES_MT6893_TOPRGU_WATCHDOG_LEASE
+	bool "Ares MT6893 finite TOPRGU watchdog-lease diagnostic"
+	depends on ARCH_MEDIATEK
+	help
+	  Temporary built-in diagnostic for the Xiaomi Ares MT6893 TOPRGU.
+	  This maps the compatible mediatek,toprgu resource and performs a
+	  finite sequence of restart-key writes without registering with the
+	  watchdog core or reset-controller framework. It has no userspace
+	  watchdog interface and must not be enabled for production kernels.
+
 config DIGICOLOR_WATCHDOG
 	tristate "Conexant Digicolor SoCs watchdog support"
 	depends on ARCH_DIGICOLOR || COMPILE_TEST

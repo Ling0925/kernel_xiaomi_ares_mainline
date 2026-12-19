@@ -21,15 +21,22 @@ struct panfrost_mmu;
 struct panfrost_job_slot;
 struct panfrost_job;
 struct panfrost_perfcnt;
+struct panfrost_wa;
 
 #define NUM_JOB_SLOTS 3
-#define MAX_PM_DOMAINS 5
+#define MAX_PM_DOMAINS 7
 
 enum panfrost_drv_comp_bits {
 	PANFROST_COMP_BIT_GPU,
 	PANFROST_COMP_BIT_JOB,
 	PANFROST_COMP_BIT_MMU,
 	PANFROST_COMP_BIT_MAX
+};
+
+enum panfrost_hw_state {
+	PANFROST_HW_READY,
+	PANFROST_HW_PENDING,
+	PANFROST_HW_FAULT,
 };
 
 /**
@@ -146,10 +153,14 @@ struct panfrost_device {
 	spinlock_t as_lock;
 	unsigned long as_in_use_mask;
 	unsigned long as_alloc_mask;
+	unsigned long as_reserved_mask;
 	unsigned long as_faulty_mask;
 	struct list_head as_lru_list;
 
 	struct panfrost_job_slot *js;
+	struct panfrost_wa *wa;
+	enum panfrost_hw_state hw_state;
+	bool reset_failed;
 
 	struct panfrost_job *jobs[NUM_JOB_SLOTS][2];
 	struct list_head scheduled_jobs;
@@ -241,7 +252,7 @@ int panfrost_unstable_ioctl_check(void);
 
 int panfrost_device_init(struct panfrost_device *pfdev);
 void panfrost_device_fini(struct panfrost_device *pfdev);
-void panfrost_device_reset(struct panfrost_device *pfdev);
+int panfrost_device_reset(struct panfrost_device *pfdev);
 
 extern const struct dev_pm_ops panfrost_pm_ops;
 

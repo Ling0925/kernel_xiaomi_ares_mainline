@@ -5,6 +5,10 @@
 #include <linux/of_clk.h>
 #include <linux/minmax.h>
 #include <linux/of_reserved_mem.h>
+#include <linux/mm.h>
+#include <linux/pfn.h>
+#include <linux/slab.h>
+#include <linux/vmalloc.h>
 #include <linux/platform_data/simplefb.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
@@ -194,6 +198,44 @@ simplefb_get_memory_of(struct drm_device *dev, struct device_node *of_node)
 		drm_warn(dev, "preferring \"memory-region\" over \"reg\" property\n");
 
 	return res;
+}
+
+
+static void simpledrm_vunmap(void *addr)
+{
+	vunmap(addr);
+}
+
+static void *simpledrm_vmap_wc(struct device *dev, resource_size_t start,
+			       resource_size_t size)
+{
+	unsigned long pfn = PHYS_PFN(start);
+	unsigned int npages = PAGE_ALIGN(size) >> PAGE_SHIFT;
+	struct page **pages;
+	void *vaddr;
+	unsigned int i;
+	int ret;
+
+	if (!pfn_is_map_memory(pfn))
+		return ERR_PTR(-EINVAL);
+
+	pages = kmalloc_array(npages, sizeof(*pages), GFP_KERNEL);
+	if (!pages)
+		return ERR_PTR(-ENOMEM);
+
+	for (i = 0; i < npages; i++)
+		pages[i] = pfn_to_page(pfn + i);
+
+	vaddr = vmap(pages, npages, VM_MAP, pgprot_writecombine(PAGE_KERNEL));
+	kfree(pages);
+	if (!vaddr)
+		return ERR_PTR(-ENOMEM);
+
+	ret = devm_add_action_or_reset(dev, simpledrm_vunmap, vaddr);
+	if (ret)
+		return ERR_PTR(ret);
+
+	return vaddr;
 }
 
 /*
@@ -700,12 +742,17 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 		drm_dbg(dev, "using system memory framebuffer at %pr\n", mem);
 
 		screen_base = devm_memremap(dev->dev, mem->start, resource_size(mem), MEMREMAP_WC);
-		if (IS_ERR(screen_base))
-			return screen_base;
+		if (IS_ERR(screen_base)) {
+			drm_info(dev, "memremap-WC failed (%ld), using WC vmap for %pr\n",
+				 PTR_ERR(screen_base), mem);
+			screen_base = simpledrm_vmap_wc(dev->dev, mem->start, resource_size(mem));
+			if (IS_ERR(screen_base))
+				return screen_base;
+		}
 
 		iosys_map_set_vaddr(&sysfb->fb_addr, screen_base);
 	} else {
-		void __iomem *screen_base;
+		unsigned long pfn;
 
 		res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
 		if (!res)
@@ -718,27 +765,43 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 			return ERR_PTR(ret);
 		}
 
-		drm_dbg(dev, "using I/O memory framebuffer at %pr\n", res);
+		pfn = PHYS_PFN(res->start);
+		if (pfn_is_map_memory(pfn)) {
+			void *ram_base;
 
-		mem = devm_request_mem_region(&pdev->dev, res->start, resource_size(res),
-					      drv->name);
-		if (!mem) {
 			/*
-			 * We cannot make this fatal. Sometimes this comes from magic
-			 * spaces our resource handlers simply don't know about. Use
-			 * the I/O-memory resource as-is and try to map that instead.
+			 * Bootloader FBs on this SoC sit in reserved System
+			 * RAM. arm64 rejects ioremap/memremap-WC of that;
+			 * vmap it write-combine instead.
 			 */
-			drm_warn(dev, "could not acquire memory region %pr\n", res);
-			mem = res;
+			drm_info(dev, "using WC vmap for System RAM framebuffer at %pr\n", res);
+			ram_base = simpledrm_vmap_wc(dev->dev, res->start, resource_size(res));
+			if (IS_ERR(ram_base))
+				return ram_base;
+			iosys_map_set_vaddr(&sysfb->fb_addr, ram_base);
+		} else {
+			void __iomem *screen_base;
+
+			drm_dbg(dev, "using I/O memory framebuffer at %pr\n", res);
+
+			mem = devm_request_mem_region(&pdev->dev, res->start, resource_size(res),
+						      drv->name);
+			if (!mem) {
+				/*
+				 * We cannot make this fatal. Sometimes this comes from magic
+				 * spaces our resource handlers simply don't know about. Use
+				 * the I/O-memory resource as-is and try to map that instead.
+				 */
+				drm_warn(dev, "could not acquire memory region %pr\n", res);
+				mem = res;
+			}
+
+			screen_base = devm_ioremap_wc(&pdev->dev, mem->start, resource_size(mem));
+			if (!screen_base)
+				return ERR_PTR(-ENOMEM);
+			iosys_map_set_vaddr_iomem(&sysfb->fb_addr, screen_base);
 		}
-
-		screen_base = devm_ioremap_wc(&pdev->dev, mem->start, resource_size(mem));
-		if (!screen_base)
-			return ERR_PTR(-ENOMEM);
-
-		iosys_map_set_vaddr_iomem(&sysfb->fb_addr, screen_base);
 	}
-
 	/*
 	 * Modesetting
 	 */

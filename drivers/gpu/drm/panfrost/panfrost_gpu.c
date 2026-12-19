@@ -35,6 +35,8 @@ static irqreturn_t panfrost_gpu_irq_handler(int irq, void *data)
 	if (state & GPU_IRQ_MASK_ERROR) {
 		u64 address = (u64) gpu_read(pfdev, GPU_FAULT_ADDRESS_HI) << 32;
 		address |= gpu_read(pfdev, GPU_FAULT_ADDRESS_LO);
+		if (panfrost_has_hw_issue(pfdev, HW_ISSUE_TTRX_3485))
+			WRITE_ONCE(pfdev->hw_state, PANFROST_HW_FAULT);
 
 		dev_warn(pfdev->dev, "GPU Fault 0x%08x (%s) at 0x%016llx\n",
 			 fault_status, panfrost_exception_name(fault_status & 0xFF),
@@ -228,6 +230,8 @@ static const struct panfrost_model gpu_models[] = {
 
 	GPU_MODEL(g57, 0x9001,
 		GPU_REV(g57, 0, 0)),
+	GPU_MODEL(g77, 0x9000,
+		GPU_REV(g77, 0, 1)),
 
 	/* MediaTek MT8192 has a Mali-G57 with a different GPU ID from the
 	 * standard. Arm's driver does not appear to handle this model.
@@ -242,14 +246,28 @@ static const struct panfrost_model gpu_models[] = {
 		GPU_REV(g57, 0, 0)),
 };
 
-static void panfrost_gpu_init_features(struct panfrost_device *pfdev)
+static const struct panfrost_model *panfrost_model_lookup(u32 id, u32 rev)
+{
+	unsigned int i;
+
+	if (id & 0xf000)
+		id &= 0xf00f;
+	if (id == 0x9000 && rev != 0x10 && rev != 0x11)
+		return NULL;
+	for (i = 0; i < ARRAY_SIZE(gpu_models); i++)
+		if (gpu_models[i].id == id)
+			return &gpu_models[i];
+	return NULL;
+}
+
+static int panfrost_gpu_init_features(struct panfrost_device *pfdev)
 {
 	u32 gpu_id, num_js, major, minor, status, rev;
 	const char *name = "unknown";
 	u64 hw_feat = 0;
 	u64 hw_issues = hw_issues_all;
 	const struct panfrost_model *model;
-	int i;
+	int i, best = -1;
 
 	pfdev->features.l2_features = gpu_read(pfdev, GPU_L2_FEATURES);
 	pfdev->features.core_features = gpu_read(pfdev, GPU_CORE_FEATURES);
@@ -304,28 +322,24 @@ static void panfrost_gpu_init_features(struct panfrost_device *pfdev)
 
 	gpu_id = pfdev->features.id;
 
-	for (model = gpu_models; model->name; model++) {
-		int best = -1;
-
-		if (!panfrost_model_eq(pfdev, model->id))
-			continue;
-
-		name = model->name;
-		hw_feat = model->features;
-		hw_issues |= model->issues;
-		for (i = 0; i < MAX_HW_REVS; i++) {
-			if (model->revs[i].revision == rev) {
-				best = i;
-				break;
-			} else if (model->revs[i].revision == (rev & ~0xf))
-				best = i;
-		}
-
-		if (best >= 0)
-			hw_issues |= model->revs[best].issues;
-
-		break;
+	model = panfrost_model_lookup(gpu_id, rev);
+	if (!model) {
+		dev_err(pfdev->dev, "unsupported GPU product %#x revision %#x\n", gpu_id, rev);
+		return -ENODEV;
 	}
+	name = model->name;
+	hw_feat = model->features;
+	hw_issues |= model->issues;
+	for (i = 0; i < MAX_HW_REVS; i++) {
+		if (model->revs[i].revision == rev) {
+			best = i;
+			break;
+		} else if (model->revs[i].revision == (rev & ~0xf)) {
+			best = i;
+		}
+	}
+	if (best >= 0)
+		hw_issues |= model->revs[best].issues;
 
 	bitmap_from_u64(pfdev->features.hw_features, hw_feat);
 	bitmap_from_u64(pfdev->features.hw_issues, hw_issues);
@@ -347,6 +361,7 @@ static void panfrost_gpu_init_features(struct panfrost_device *pfdev)
 
 	dev_info(pfdev->dev, "shader_present=0x%0llx l2_present=0x%0llx",
 		 pfdev->features.shader_present, pfdev->features.l2_present);
+	return 0;
 }
 
 void panfrost_cycle_counter_get(struct panfrost_device *pfdev)
@@ -418,7 +433,7 @@ static u64 panfrost_get_core_mask(struct panfrost_device *pfdev)
 	return core_mask;
 }
 
-void panfrost_gpu_power_on(struct panfrost_device *pfdev)
+int panfrost_gpu_power_on(struct panfrost_device *pfdev)
 {
 	int ret;
 	u32 val;
@@ -431,22 +446,27 @@ void panfrost_gpu_power_on(struct panfrost_device *pfdev)
 	ret = readl_relaxed_poll_timeout(pfdev->iomem + L2_READY_LO,
 		val, val == (pfdev->features.l2_present & core_mask),
 		10, 20000);
-	if (ret)
+	if (ret) {
 		dev_err(pfdev->dev, "error powering up gpu L2");
+		return ret;
+	}
 
 	gpu_write(pfdev, SHADER_PWRON_LO,
 		  pfdev->features.shader_present & core_mask);
 	ret = readl_relaxed_poll_timeout(pfdev->iomem + SHADER_READY_LO,
 		val, val == (pfdev->features.shader_present & core_mask),
 		10, 20000);
-	if (ret)
+	if (ret) {
 		dev_err(pfdev->dev, "error powering up gpu shader");
+		return ret;
+	}
 
 	gpu_write(pfdev, TILER_PWRON_LO, pfdev->features.tiler_present);
 	ret = readl_relaxed_poll_timeout(pfdev->iomem + TILER_READY_LO,
 		val, val == pfdev->features.tiler_present, 10, 1000);
 	if (ret)
 		dev_err(pfdev->dev, "error powering up gpu tiler");
+	return ret;
 }
 
 void panfrost_gpu_power_off(struct panfrost_device *pfdev)
@@ -489,7 +509,11 @@ int panfrost_gpu_init(struct panfrost_device *pfdev)
 	if (err)
 		return err;
 
-	panfrost_gpu_init_features(pfdev);
+	err = panfrost_gpu_init_features(pfdev);
+	if (err)
+		return err;
+	if (panfrost_has_hw_issue(pfdev, HW_ISSUE_TTRX_3485))
+		WRITE_ONCE(pfdev->hw_state, PANFROST_HW_PENDING);
 
 	err = dma_set_mask_and_coherent(pfdev->dev,
 		DMA_BIT_MASK(FIELD_GET(0xff00, pfdev->features.mmu_features)));
@@ -509,9 +533,7 @@ int panfrost_gpu_init(struct panfrost_device *pfdev)
 		return err;
 	}
 
-	panfrost_gpu_power_on(pfdev);
-
-	return 0;
+	return panfrost_gpu_power_on(pfdev);
 }
 
 void panfrost_gpu_fini(struct panfrost_device *pfdev)

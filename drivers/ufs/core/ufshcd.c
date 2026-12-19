@@ -38,6 +38,8 @@
 #include "ufshcd-crypto.h"
 #include <linux/unaligned.h>
 
+#include <asm/ares_breadcrumb.h>
+
 #define CREATE_TRACE_POINTS
 #include "ufs_trace.h"
 
@@ -78,6 +80,19 @@ enum {
 
 /* maximum number of reset retries before giving up */
 #define MAX_HOST_RESET_RETRIES 5
+
+static __always_inline bool ufshcd_ares_mtk_host(const struct ufs_hba *hba)
+{
+	return hba->vops && hba->vops->name &&
+		!strcmp(hba->vops->name, "mediatek.ufshci");
+}
+
+static __always_inline void ufshcd_ares_ufs_marker(struct ufs_hba *hba,
+						   u32 stage)
+{
+	if (ufshcd_ares_mtk_host(hba))
+		ares_breadcrumb_write_late_stage(stage);
+}
 
 /* Maximum number of error handler retries before giving up */
 #define MAX_ERR_HANDLER_RETRIES 5
@@ -9094,6 +9109,8 @@ static void ufshcd_async_scan(void *data, async_cookie_t cookie)
 	/* Initialize hba, detect and initialize UFS device */
 	probe_start = ktime_get();
 	ret = ufshcd_probe_hba(hba, true);
+	if (!ret)
+		ufshcd_ares_ufs_marker(hba, ARES_BC_STAGE_UFS_LEGACY_PROBE_HBA_SUCCESS);
 	ufshcd_process_probe_result(hba, probe_start, ret);
 	up(&hba->host_sem);
 	if (ret)
@@ -9101,6 +9118,8 @@ static void ufshcd_async_scan(void *data, async_cookie_t cookie)
 
 	/* Probe and add UFS logical units  */
 	ret = ufshcd_add_lus(hba);
+	if (!ret)
+		ufshcd_ares_ufs_marker(hba, ARES_BC_STAGE_UFS_LEGACY_ADD_LUS_SUCCESS);
 
 out:
 	pm_runtime_put_sync(hba->dev);
@@ -10590,6 +10609,8 @@ static int ufshcd_add_scsi_host(struct ufs_hba *hba)
 {
 	int err;
 
+	ufshcd_ares_ufs_marker(hba, ARES_BC_STAGE_UFS_LEGACY_ADD_SCSI_ENTRY);
+
 	if (is_mcq_supported(hba)) {
 		ufshcd_mcq_enable(hba);
 		err = ufshcd_alloc_mcq(hba);
@@ -10603,12 +10624,14 @@ static int ufshcd_add_scsi_host(struct ufs_hba *hba)
 				err);
 		}
 	}
+	ufshcd_ares_ufs_marker(hba, ARES_BC_STAGE_UFS_LEGACY_MCQ_SETUP_COMPLETE);
 	if (!is_mcq_supported(hba) && !hba->lsdb_sup) {
 		dev_err(hba->dev,
 			"%s: failed to initialize (legacy doorbell mode not supported)\n",
 			__func__);
 		return -EINVAL;
 	}
+	ufshcd_ares_ufs_marker(hba, ARES_BC_STAGE_UFS_LEGACY_CAPABILITY_PASSED);
 
 	err = scsi_add_host(hba->host, hba->dev);
 	if (err) {
@@ -10616,6 +10639,7 @@ static int ufshcd_add_scsi_host(struct ufs_hba *hba)
 		return err;
 	}
 	hba->scsi_host_added = true;
+	ufshcd_ares_ufs_marker(hba, ARES_BC_STAGE_UFS_LEGACY_SCSI_HOST_ADDED);
 
 	hba->tmf_tag_set = (struct blk_mq_tag_set) {
 		.nr_hw_queues	= 1,
@@ -10625,17 +10649,20 @@ static int ufshcd_add_scsi_host(struct ufs_hba *hba)
 	err = blk_mq_alloc_tag_set(&hba->tmf_tag_set);
 	if (err < 0)
 		goto remove_scsi_host;
+	ufshcd_ares_ufs_marker(hba, ARES_BC_STAGE_UFS_LEGACY_TAG_SET_ALLOCATED);
 	hba->tmf_queue = blk_mq_alloc_queue(&hba->tmf_tag_set, NULL, NULL);
 	if (IS_ERR(hba->tmf_queue)) {
 		err = PTR_ERR(hba->tmf_queue);
 		goto free_tmf_tag_set;
 	}
+	ufshcd_ares_ufs_marker(hba, ARES_BC_STAGE_UFS_LEGACY_QUEUE_ALLOCATED);
 	hba->tmf_rqs = devm_kcalloc(hba->dev, hba->nutmrs,
 				    sizeof(*hba->tmf_rqs), GFP_KERNEL);
 	if (!hba->tmf_rqs) {
 		err = -ENOMEM;
 		goto free_tmf_queue;
 	}
+	ufshcd_ares_ufs_marker(hba, ARES_BC_STAGE_UFS_LEGACY_TMF_RQS_ALLOCATED);
 
 	return 0;
 
@@ -10889,6 +10916,7 @@ initialized:
 		goto out_disable;
 
 	ufs_sysfs_add_nodes(hba->dev);
+	ufshcd_ares_ufs_marker(hba, ARES_BC_STAGE_UFS_LEGACY_ASYNC_SCHEDULE_PRE);
 	async_schedule(ufshcd_async_scan, hba);
 
 	device_enable_async_suspend(dev);

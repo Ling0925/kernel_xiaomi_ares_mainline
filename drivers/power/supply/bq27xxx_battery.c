@@ -1984,6 +1984,8 @@ static int bq27xxx_battery_pwr_avg(struct bq27xxx_device_info *di,
 
 	if (di->opts & BQ27XXX_O_ZERO)
 		val->intval = (power * BQ27XXX_POWER_CONSTANT) / BQ27XXX_RS;
+	else if (di->chip == BQ27Z561)
+		val->intval = (int)((s16)power) * 1000;
 	else
 		/* Other gauges return a signed value in units of 10mW */
 		val->intval = (int)((s16)power) * 10000;

@@ -191,6 +191,20 @@ config PINCTRL_MT6893
 	  Say yes here to support pin controller and gpio driver
 	  on the MediaTek Dimensity 1200 MT6893 Smartphone SoC.
 
+config PINCTRL_ARES_STUB
+	bool "Xiaomi ares vendor-DT pinctrl/GPIO stub"
+	depends on OF
+	depends on ARM64 || COMPILE_TEST
+	select PINMUX
+	select GPIOLIB
+	select EINT_MTK
+	help
+	  Bind the vendor hybrid DT /pinctrl node (compatible
+	  mediatek,mt6885-pinctrl) as a no-op pinctrl provider plus a
+	  220-pin GPIO chip at 0x10005000. Do not match this compatible
+	  from PINCTRL_MT6893; the real paris driver would retune USB,
+	  UFS and display pads on this packed DT.
+
 config PINCTRL_MT7622
 	bool "MediaTek MT7622 pin control"
 	depends on OF

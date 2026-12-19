@@ -25,6 +25,8 @@
 #include <ufs/ufs_quirks.h>
 #include <ufs/unipro.h>
 
+#include <asm/ares_breadcrumb.h>
+
 #include "ufs-mediatek.h"
 #include "ufs-mediatek-sip.h"
 
@@ -52,6 +54,8 @@ static const struct ufs_dev_quirk ufs_mtk_dev_fixups[] = {
 static const struct of_device_id ufs_mtk_of_match[] = {
 	{ .compatible = "mediatek,mt8183-ufshci" },
 	{ .compatible = "mediatek,mt8195-ufshci" },
+	/* Temporary local match for the vendor Ares r13 diagnostic only. */
+	{ .compatible = "mediatek,ufshci" },
 	{},
 };
 MODULE_DEVICE_TABLE(of, ufs_mtk_of_match);
@@ -1231,6 +1235,9 @@ static int ufs_mtk_init(struct ufs_hba *hba)
 
 	/* Initialize host capability */
 	ufs_mtk_init_host_caps(hba);
+	if (host->caps & UFS_MTK_CAP_DISABLE_MCQ)
+		ares_breadcrumb_write_late_stage(
+			ARES_BC_STAGE_UFS_MTK_CAPS_DISABLE_MCQ);
 
 	ufs_mtk_init_mcq_irq(hba);
 
@@ -1274,8 +1281,11 @@ static int ufs_mtk_init(struct ufs_hba *hba)
 	if (host->caps & UFS_MTK_CAP_DISABLE_AH8)
 		hba->caps |= UFSHCD_CAP_HIBERN8_WITH_CLK_GATING;
 
-	if (host->caps & UFS_MTK_CAP_DISABLE_MCQ)
+	if (host->caps & UFS_MTK_CAP_DISABLE_MCQ) {
 		hba->quirks |= UFSHCD_QUIRK_BROKEN_LSDBS_CAP;
+		ares_breadcrumb_write_late_stage(
+			ARES_BC_STAGE_UFS_MTK_QUIRK_BROKEN_LSDBS);
+	}
 
 	ufs_mtk_init_clocks(hba);
 

@@ -1,0 +1,274 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* LK-retained MT6893 command-mode scanout. No cold-start support. */
+#include <linux/iopoll.h>
+#include <linux/delay.h>
+
+struct ares_retained {
+	void __iomem *dsi, *dsc, *mmsys, *mutex, *rdma, *ovl[2], *larb[2];
+	bool dsi_active;
+	int fault;
+	u64 frames;
+	u32 scanout_address, scanout_pitch;
+	bool direct;
+	bool panel_on, fresh_frame;
+	u64 panel_on_count, panel_off_count;
+};
+
+static int ares_expect(struct device *dev, void __iomem *base,
+		       u32 off, u32 mask, u32 expected, const char *name)
+{
+	u32 value = readl(base + off);
+
+	if ((value & mask) == expected)
+		return 0;
+	dev_err(dev, "retained %s +%#x: %#x mask %#x expected %#x\n",
+		name, off, value, mask, expected);
+	return -ENODEV;
+}
+
+static struct ares_retained *ares_retained_init(struct device *dev,
+		resource_size_t fb, unsigned int pitch, unsigned int format)
+{
+	struct ares_retained *r;
+	unsigned int i;
+	u32 size = 2400 << 16 | 1080;
+	int ret;
+
+	if (!of_machine_is_compatible("mediatek,MT6893") || fb != 0x78016000 ||
+	    pitch != 1080 * 4 || format != DRM_FORMAT_ARGB8888)
+		return ERR_PTR(-EINVAL);
+	r = devm_kzalloc(dev, sizeof(*r), GFP_KERNEL);
+	if (!r)
+		return ERR_PTR(-ENOMEM);
+	r->dsi = devm_ioremap(dev, 0x1400e000, 0x1000);
+	r->dsc = devm_ioremap(dev, 0x14124000, 0x1000);
+	r->mmsys = devm_ioremap(dev, 0x14116000, 0x1000);
+	r->mutex = devm_ioremap(dev, 0x14117000, 0x1000);
+	r->rdma = devm_ioremap(dev, 0x14003000, 0x1000);
+	r->ovl[0] = devm_ioremap(dev, 0x14000000, 0x1000);
+	r->ovl[1] = devm_ioremap(dev, 0x14001000, 0x1000);
+	r->larb[0] = devm_ioremap(dev, 0x14118000, 0x1000);
+	r->larb[1] = devm_ioremap(dev, 0x14119000, 0x1000);
+	if (!r->dsi || !r->dsc || !r->mmsys || !r->mutex || !r->rdma ||
+	    !r->ovl[0] || !r->ovl[1] || !r->larb[0] || !r->larb[1])
+		return ERR_PTR(-ENOMEM);
+
+#define EXPECT(block, off, mask, val) do { \
+	ret = ares_expect(dev, r->block, off, mask, val, #block); \
+	if (ret) \
+		return ERR_PTR(ret); \
+} while (0)
+	EXPECT(dsi, 0x10, ~(u32)BIT(1), 0x01000000); /* LK state, no reset. */
+	EXPECT(dsi, 0x14, 3, 0);
+	EXPECT(dsi, 0x1c, 0x77fff, (5 << 16) | 1080);
+	EXPECT(dsi, 0x38, ~0U, (2400 << 16) | 360);
+	EXPECT(dsi, 0x104, BIT(0), BIT(0)); /* Retained HS clock. */
+	EXPECT(dsi, 0x08, ~0U, 0); /* No unowned DSI interrupt handler. */
+	EXPECT(dsc, 0x00, BIT(0) | BIT(4) | BIT(5), BIT(0));
+	EXPECT(dsc, 0x18, 0xffff, 1080);
+	EXPECT(dsc, 0x1c, 0xffff, 2399);
+	EXPECT(dsc, 0x20, 0xffff, 1080);
+	EXPECT(dsc, 0x24, 0xffff, 39);
+	EXPECT(dsc, 0x28, ~0U, 1080);
+	EXPECT(mmsys, 0xf48, 3, 0);
+	EXPECT(mmsys, 0xf80, 3, 1);
+	EXPECT(mmsys, 0xf88, 3, 1);
+	EXPECT(mmsys, 0xff8, 3, 1);
+	EXPECT(mmsys, 0xf54, 3, 3);
+	EXPECT(rdma, 0x10, 3, 1); /* Direct link, not memory mode. */
+#undef EXPECT
+
+	/* Captured r37b: OVL0 layer1 is the full-screen top layer. */
+	for (i = 0; i < 2; i++) {
+		void __iomem *ovl = r->ovl[i];
+		u32 off = i ? 0 : 0x20;
+		u32 address = i ? 0x78a0c000 : 0x78016000;
+		u32 row_pitch = i ? 4352 : 4320;
+
+		if (!(readl(ovl + 0xc) & 1) || readl(ovl + 0x20) != size ||
+		    readl(ovl + 0x2c) != (i ? 1 : 2) ||
+		    (readl(ovl + 0x24) & 0xf0) || (readl(ovl + 0x324) & 7) ||
+		    readl(ovl + 0xf40 + off) != address ||
+		    readl(ovl + 0x44 + off) != row_pitch ||
+		    readl(ovl + 0x40 + off) != 0x00100000 ||
+		    readl(ovl + 0x38 + off) != size ||
+		    readl(ovl + 0x3c + off) || readl(ovl + 0x4c + off) ||
+		    readl(ovl + 0xc0 + off) != 1 ||
+		    readl(ovl + 0x30 + off) != 0x21ff ||
+		    (readl(r->larb[i] + 0x380 + 4 * (i ? 3 : 2)) & 1) ||
+		    (readl(r->larb[i] + 0x380 + 4 * (i ? 6 : 5)) & 1)) {
+			dev_err(dev, "retained OVL%u differs from captured LK layout\n", i);
+			return ERR_PTR(-ENODEV);
+		}
+	}
+	if (readl(r->mutex + 0x2c) ||
+	    readl(r->mutex + 0x30) != 0x22000bf7 ||
+	    readl(r->mutex + 0x34) != 1)
+		return ERR_PTR(-ENODEV);
+	r->dsi_active = !!(readl(r->dsi + 0x10) & BIT(1));
+	r->scanout_address = fb;
+	r->scanout_pitch = pitch;
+	r->panel_on = true;
+	dev_info(dev, "retained DSI0/DSC top OVL0 layer1 mutex0 fb=%pa\n", &fb);
+	return r;
+}
+
+static int ares_retained_idle(struct ares_retained *r)
+{
+	u32 status;
+
+	if (r->fault)
+		return r->fault;
+	return readl_poll_timeout(r->dsi + 0x0c, status,
+				 !(status & BIT(31)), 100, 100000);
+}
+
+static bool ares_retained_dma_idle(struct ares_retained *r)
+{
+	u32 status = readl(r->ovl[0]);
+	u32 flow = readl(r->ovl[0] + 0x240) & 0x3ff;
+
+	return !(status & BIT(0)) && (status & BIT(2)) &&
+		(flow == 1 || flow == 2) &&
+		!readl(r->larb[0] + 0x288) && !readl(r->larb[0] + 0x788) &&
+		!readl(r->larb[0] + 0x294) && !readl(r->larb[0] + 0x794);
+}
+
+static int ares_retained_quiesce(struct ares_retained *r)
+{
+	bool idle;
+	int ret = ares_retained_idle(r);
+
+	if (ret)
+		return ret;
+	return read_poll_timeout(ares_retained_dma_idle, idle, idle,
+				 100, 100000, false, r);
+}
+
+static int ares_retained_frame(struct ares_retained *r)
+{
+	u32 status;
+	int ret;
+
+	if (!r->dsi_active) {
+		/* mtk_dsi_enable(): resume the engine without resetting the PHY. */
+		writel(readl(r->dsi + 0x10) | BIT(1), r->dsi + 0x10);
+		r->dsi_active = true;
+	}
+	/* Order buffer/configuration writes before starting display DMA. */
+	wmb();
+	status = readl(r->dsi + 0x0c);
+	writel(status & ~(BIT(1) | BIT(4) | BIT(12) | BIT(14)), r->dsi + 0x0c);
+	writel(0, r->mutex + 0x08);
+	writel(1, r->mutex + 0x20);
+	writel(readl(r->mmsys + 0xf0) | 1, r->mmsys + 0xf0);
+	writel(0x002c3909, r->dsi + 0x200);
+	writel(1, r->dsi + 0x60);
+	writel(0, r->dsi + 0x00);
+	writel(1, r->dsi + 0x00);
+	ret = readl_poll_timeout(r->dsi + 0x0c, status,
+				(status & BIT(4)) && !(status & BIT(31)), 100, 100000);
+	if (!ret && (status & (BIT(12) | BIT(14))))
+		ret = -EIO;
+	if (ret)
+		r->fault = ret;
+	return ret;
+}
+
+static int ares_retained_panel(struct ares_retained *r, bool on)
+{
+	u32 status;
+	int ret = ares_retained_quiesce(r);
+
+	if (ret)
+		return ret;
+	if (r->panel_on == on)
+		return 0;
+	if (on && !r->fresh_frame)
+		return -EINVAL;
+	if (!r->dsi_active) {
+		writel(readl(r->dsi + 0x10) | BIT(1), r->dsi + 0x10);
+		r->dsi_active = true;
+	}
+	status = readl(r->dsi + 0x0c);
+	writel(status & ~(BIT(1) | BIT(4) | BIT(12) | BIT(14)), r->dsi + 0x0c);
+	writel(on ? 0x00290500 : 0x00280500, r->dsi + 0x200);
+	writel(1, r->dsi + 0x60);
+	wmb();
+	writel(0, r->dsi + 0x00);
+	writel(1, r->dsi + 0x00);
+	ret = readl_poll_timeout(r->dsi + 0x0c, status,
+				(status & BIT(1)) && !(status & BIT(31)), 100, 100000);
+	if (!ret && (status & (BIT(12) | BIT(14))))
+		ret = -EIO;
+	if (!ret)
+		ret = ares_retained_quiesce(r);
+	if (ret) {
+		r->fault = ret;
+		return ret;
+	}
+	usleep_range(10000, 11000);
+	r->panel_on = on;
+	if (on) {
+		r->panel_on_count++;
+	} else {
+		r->panel_off_count++;
+		r->fresh_frame = false;
+	}
+	return 0;
+}
+
+static int ares_retained_set_address(struct ares_retained *r, u32 address,
+				     u32 pitch, bool opaque)
+{
+	u32 con = opaque ? 0x20ff : 0x21ff;
+	u32 stride = pitch | (opaque ? BIT(28) : 0);
+
+	writel(con, r->ovl[0] + 0x50);
+	writel(stride, r->ovl[0] + 0x64);
+	writel(address, r->ovl[0] + 0xf60);
+	if (readl(r->ovl[0] + 0x50) != con ||
+	    readl(r->ovl[0] + 0x64) != stride ||
+	    readl(r->ovl[0] + 0xf60) != address)
+		return -EIO;
+	return 0;
+}
+
+static int ares_retained_scanout(struct ares_retained *r, u32 address,
+				  u32 pitch, bool opaque)
+{
+	int ret = ares_retained_quiesce(r);
+
+	if (ret)
+		return ret;
+	/* XR24 has undefined X bytes: constant blending must ignore pixel alpha. */
+	ret = ares_retained_set_address(r, address, pitch, opaque);
+	if (ret)
+		return ret;
+	ret = ares_retained_frame(r);
+	if (!ret)
+		ret = ares_retained_quiesce(r);
+	if (!ret) {
+		r->frames++;
+		r->scanout_address = address;
+		r->scanout_pitch = pitch;
+		r->direct = opaque;
+		r->fresh_frame = true;
+	}
+	return ret;
+}
+
+static int ares_retained_restore(struct ares_retained *r)
+{
+	int ret = ares_retained_quiesce(r);
+
+	if (ret)
+		return ret;
+	ret = ares_retained_set_address(r, 0x78016000, 4320, false);
+	if (!ret) {
+		r->scanout_address = 0x78016000;
+		r->scanout_pitch = 4320;
+		r->direct = false;
+	}
+	return ret;
+}

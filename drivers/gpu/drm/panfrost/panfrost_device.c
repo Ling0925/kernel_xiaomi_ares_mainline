@@ -17,6 +17,7 @@
 #include "panfrost_job.h"
 #include "panfrost_mmu.h"
 #include "panfrost_perfcnt.h"
+#include "panfrost_wa.h"
 
 static int panfrost_reset_init(struct panfrost_device *pfdev)
 {
@@ -258,9 +259,13 @@ int panfrost_device_init(struct panfrost_device *pfdev)
 	if (err)
 		goto out_gpu;
 
-	err = panfrost_job_init(pfdev);
+	err = panfrost_wa_init(pfdev);
 	if (err)
 		goto out_mmu;
+
+	err = panfrost_job_init(pfdev);
+	if (err)
+		goto out_wa;
 
 	err = panfrost_perfcnt_init(pfdev);
 	if (err)
@@ -269,6 +274,8 @@ int panfrost_device_init(struct panfrost_device *pfdev)
 	return 0;
 out_job:
 	panfrost_job_fini(pfdev);
+out_wa:
+	panfrost_wa_fini(pfdev);
 out_mmu:
 	panfrost_mmu_fini(pfdev);
 out_gpu:
@@ -290,6 +297,7 @@ void panfrost_device_fini(struct panfrost_device *pfdev)
 {
 	panfrost_perfcnt_fini(pfdev);
 	panfrost_job_fini(pfdev);
+	panfrost_wa_fini(pfdev);
 	panfrost_mmu_fini(pfdev);
 	panfrost_gpu_fini(pfdev);
 	panfrost_devfreq_fini(pfdev);
@@ -399,13 +407,27 @@ bool panfrost_exception_needs_reset(const struct panfrost_device *pfdev,
 	return false;
 }
 
-void panfrost_device_reset(struct panfrost_device *pfdev)
+int panfrost_device_reset(struct panfrost_device *pfdev)
 {
-	panfrost_gpu_soft_reset(pfdev);
+	int ret;
 
-	panfrost_gpu_power_on(pfdev);
+	WRITE_ONCE(pfdev->hw_state, PANFROST_HW_PENDING);
+	panfrost_mmu_suspend_irq(pfdev);
+	ret = panfrost_gpu_soft_reset(pfdev);
+	pfdev->reset_failed = !!ret;
+	if (ret)
+		return ret;
+	ret = panfrost_gpu_power_on(pfdev);
+	if (ret)
+		return ret;
 	panfrost_mmu_reset(pfdev);
+	ret = panfrost_wa_run(pfdev);
+	if (ret)
+		return ret;
+	if (!pfdev->wa)
+		WRITE_ONCE(pfdev->hw_state, PANFROST_HW_READY);
 	panfrost_job_enable_interrupts(pfdev);
+	return 0;
 }
 
 static int panfrost_device_runtime_resume(struct device *dev)
@@ -429,11 +451,16 @@ static int panfrost_device_runtime_resume(struct device *dev)
 		}
 	}
 
-	panfrost_device_reset(pfdev);
+	ret = panfrost_device_reset(pfdev);
+	if (ret)
+		goto err_reset;
 	panfrost_devfreq_resume(pfdev);
 
 	return 0;
 
+err_reset:
+	if ((pfdev->comp->pm_features & BIT(GPU_PM_RT)) && pfdev->bus_clock)
+		clk_disable(pfdev->bus_clock);
 err_bus_clk:
 	if (pfdev->comp->pm_features & BIT(GPU_PM_RT))
 		clk_disable(pfdev->clock);
@@ -446,6 +473,10 @@ err_clk:
 static int panfrost_device_runtime_suspend(struct device *dev)
 {
 	struct panfrost_device *pfdev = dev_get_drvdata(dev);
+
+	/* Keep L2 powered until the G77 921/1336 shutdown contract is verified. */
+	if (panfrost_model_eq(pfdev, 0x9000))
+		return -EBUSY;
 
 	if (!panfrost_job_is_idle(pfdev))
 		return -EBUSY;

@@ -43,6 +43,12 @@
 #define SSUSB_SIFSLV_V2_CHIP		0x100
 #define SSUSB_SIFSLV_V2_U3PHYD		0x200
 #define SSUSB_SIFSLV_V2_U3PHYA		0x400
+/*
+ * Combined MT6885/MT6893 V2 port: USB3 PHYA relative to the USB2 window.
+ * Vendor phy_inst_init() maps sif_u3phya = port_base + 0xb00 when the
+ * instance is PHY_TYPE_USB3 and the mapped window is 0x1000 bytes.
+ */
+#define SSUSB_SIFSLV_V2_U3PHYA_FROM_U2	0xb00
 
 #define U3P_MISC_REG1		0x04
 #define MR1_EFUSE_AUTO_LOAD_DIS		BIT(6)
@@ -111,6 +117,9 @@
 
 #define U3P_U2PHYDTM1		0x06C
 #define P2C_RG_UART_EN			BIT(16)
+#define P2C_FORCE_VBUSVALID		BIT(13)
+#define P2C_FORCE_SESSEND		BIT(12)
+#define P2C_FORCE_AVALID		BIT(10)
 #define P2C_FORCE_IDDIG		BIT(9)
 #define P2C_RG_VBUSVALID		BIT(5)
 #define P2C_RG_SESSEND			BIT(4)
@@ -135,6 +144,7 @@
 
 #define U3P_U3_PHYA_REG1	0x004
 #define P3A_RG_CLKDRV_AMP		GENMASK(31, 29)
+#define P3A_RG_VUSB10_ON		BIT(29)
 
 #define U3P_U3_PHYA_REG6	0x018
 #define P3A_RG_TX_EIDLE_CM		GENMASK(31, 28)
@@ -312,6 +322,7 @@ struct u3phy_banks {
 struct mtk_phy_instance {
 	struct phy *phy;
 	void __iomem *port_base;
+	resource_size_t port_size;
 	union {
 		struct u2phy_banks u2_banks;
 		struct u3phy_banks u3_banks;
@@ -738,7 +749,7 @@ static void hs_slew_rate_calibrate(struct mtk_tphy *tphy,
 		/* if FM detection fail, set default value */
 		calibration_val = 4;
 	}
-	dev_dbg(tphy->dev, "phy:%d, fm_out:%d, calib:%d (clk:%d, coef:%d)\n",
+	dev_info(tphy->dev, "phy:%d, fm_out:%d, calib:%d (clk:%d, coef:%d)\n",
 		instance->index, fm_out, calibration_val,
 		tphy->src_ref_clk, tphy->src_coef);
 
@@ -818,12 +829,37 @@ static void u2_phy_pll_26m_set(struct mtk_tphy *tphy,
 			 P2R_RG_U2PLL_FRA_EN | P2R_RG_U2PLL_REFCLK_SEL);
 }
 
+static void u2_phy_vusb10_on(struct mtk_tphy *tphy,
+			     struct mtk_phy_instance *instance)
+{
+	void __iomem *phya;
+	u32 val;
+
+	if (tphy->pdata->version != MTK_PHY_V2)
+		return;
+
+	if (instance->port_size < SSUSB_SIFSLV_V2_U3PHYA_FROM_U2 +
+				  U3P_U3_PHYA_REG1 + sizeof(u32)) {
+		dev_info(tphy->dev,
+			 "u2_phy_vusb10_on skip, port_size=0x%llx\n",
+			 (unsigned long long)instance->port_size);
+		return;
+	}
+
+	phya = instance->port_base + SSUSB_SIFSLV_V2_U3PHYA_FROM_U2;
+	mtk_phy_set_bits(phya + U3P_U3_PHYA_REG1, P3A_RG_VUSB10_ON);
+	val = readl(phya + U3P_U3_PHYA_REG1);
+	dev_info(tphy->dev, "u2_phy_vusb10_on phya_reg1=0x%08x\n", val);
+}
+
 static void u2_phy_instance_init(struct mtk_tphy *tphy,
 	struct mtk_phy_instance *instance)
 {
 	struct u2phy_banks *u2_banks = &instance->u2_banks;
 	void __iomem *com = u2_banks->com;
 	u32 index = instance->index;
+
+	u2_phy_vusb10_on(tphy, instance);
 
 	/* switch to USB function, and enable usb pll */
 	mtk_phy_clear_bits(com + U3P_U2PHYDTM0, P2C_FORCE_UART_EN | P2C_FORCE_SUSPENDM);
@@ -871,11 +907,22 @@ static void u2_phy_instance_power_on(struct mtk_tphy *tphy,
 	void __iomem *com = u2_banks->com;
 	u32 index = instance->index;
 
+	u2_phy_vusb10_on(tphy, instance);
+	udelay(250);
+
 	/* OTG Enable */
 	mtk_phy_set_bits(com + U3P_USBPHYACR6, PA6_RG_U2_OTG_VBUSCMP_EN);
 
-	mtk_phy_set_bits(com + U3P_U2PHYDTM1, P2C_RG_VBUSVALID | P2C_RG_AVALID);
-
+	/*
+	 * Vendor phy_init_soc() FORCE-overrides VBUS/AValid/SessEnd so the
+	 * analog comparator cannot hide a software device-mode session.
+	 * Mainline previously wrote only the RG bits, which the PHY ignores
+	 * unless the matching FORCE bits are set.
+	 */
+	mtk_phy_set_bits(com + U3P_U2PHYDTM1,
+			 P2C_FORCE_VBUSVALID | P2C_FORCE_AVALID |
+			 P2C_FORCE_SESSEND | P2C_RG_VBUSVALID |
+			 P2C_RG_AVALID);
 	mtk_phy_clear_bits(com + U3P_U2PHYDTM1, P2C_RG_SESSEND);
 
 	if (tphy->pdata->avoid_rx_sen_degradation && index) {
@@ -883,7 +930,11 @@ static void u2_phy_instance_power_on(struct mtk_tphy *tphy,
 
 		mtk_phy_set_bits(com + U3P_U2PHYDTM0, P2C_RG_SUSPENDM | P2C_FORCE_SUSPENDM);
 	}
-	dev_dbg(tphy->dev, "%s(%d)\n", __func__, index);
+	dev_info(tphy->dev,
+		 "u2_phy_instance_power_on(%d) acr1=0x%08x acr6=0x%08x dtm1=0x%08x\n",
+		 index, readl(com + U3P_USBPHYACR1),
+		 readl(com + U3P_USBPHYACR6),
+		 readl(com + U3P_U2PHYDTM1));
 }
 
 static void u2_phy_instance_power_off(struct mtk_tphy *tphy,
@@ -1145,11 +1196,11 @@ static void phy_parse_property(struct mtk_tphy *tphy,
 				 &instance->discth);
 	device_property_read_u32(dev, "mediatek,pre-emphasis",
 				 &instance->pre_emphasis);
-	dev_dbg(dev, "bc12:%d, src:%d, vrt:%d, term:%d, intr:%d, disc:%d\n",
-		instance->bc12_en, instance->eye_src,
-		instance->eye_vrt, instance->eye_term,
-		instance->intr, instance->discth);
-	dev_dbg(dev, "pre-emp:%d\n", instance->pre_emphasis);
+	dev_info(dev, "bc12:%d, src:%d, vrt:%d, term:%d, intr:%d, disc:%d, pre-emp:%d\n",
+		 instance->bc12_en, instance->eye_src,
+		 instance->eye_vrt, instance->eye_term,
+		 instance->intr, instance->discth,
+		 instance->pre_emphasis);
 }
 
 static void u2_phy_props_set(struct mtk_tphy *tphy,
@@ -1641,6 +1692,7 @@ static int mtk_tphy_probe(struct platform_device *pdev)
 		instance->port_base = devm_ioremap_resource(subdev, &res);
 		if (IS_ERR(instance->port_base))
 			return PTR_ERR(instance->port_base);
+		instance->port_size = resource_size(&res);
 
 		instance->phy = phy;
 		instance->index = port;
