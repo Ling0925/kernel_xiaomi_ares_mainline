@@ -32,10 +32,111 @@ static ssize_t panel_status_show(struct device *dev,
 		READ_ONCE(r->fault));
 }
 static DEVICE_ATTR_RO(panel_status);
+
+static ssize_t dsi_diag_show(struct device *dev,
+			     struct device_attribute *attr, char *buf)
+{
+	struct ares_lk_device *sdev = dev_get_drvdata(dev);
+	struct ares_retained *r = sdev->retained;
+	u32 con0 = r->mipi_tx ? readl(r->mipi_tx + 0x2c) : 0;
+	u32 con1 = r->mipi_tx ? readl(r->mipi_tx + 0x30) : 0;
+
+	return sysfs_emit(buf,
+		"irq=%d irq_frames=%llu te_detected=%d te_sync=%d te_irqs=%llu "
+		"txrx_orig=%#x txrx_now=%#x mipi_rate=%uMbps con0=%#x con1=%#x "
+		"timecon=%#x,%#x,%#x,%#x last_frame_us=%u max_frame_us=%u "
+		"panel_fps=%u fault=%d\n",
+		r->irq, READ_ONCE(r->irq_frames), r->te_detected,
+		READ_ONCE(r->te_sync), READ_ONCE(r->te_irqs),
+		r->txrx_ctrl_orig, readl(r->dsi + 0x18),
+		READ_ONCE(r->mipi_rate_mbps), con0, con1,
+		readl(r->dsi + 0x110), readl(r->dsi + 0x114),
+		readl(r->dsi + 0x118), readl(r->dsi + 0x11c),
+		READ_ONCE(r->last_frame_us), READ_ONCE(r->max_frame_us),
+		READ_ONCE(r->panel_fps), READ_ONCE(r->fault));
+}
+static DEVICE_ATTR_RO(dsi_diag);
+
+static ssize_t te_sync_show(struct device *dev,
+			    struct device_attribute *attr, char *buf)
+{
+	struct ares_lk_device *sdev = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(sdev->retained->te_sync) ? 1U : 0U);
+}
+
+static ssize_t te_sync_store(struct device *dev,
+			     struct device_attribute *attr,
+			     const char *buf, size_t count)
+{
+	struct ares_lk_device *sdev = dev_get_drvdata(dev);
+	bool val;
+	int ret;
+
+	ret = kstrtobool(buf, &val);
+	if (ret)
+		return ret;
+	WRITE_ONCE(sdev->retained->te_sync, val);
+	return count;
+}
+static DEVICE_ATTR_RW(te_sync);
+
+static ssize_t mipi_rate_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	struct ares_lk_device *sdev = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(sdev->retained->mipi_rate_mbps));
+}
+
+static ssize_t mipi_rate_store(struct device *dev,
+			       struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct ares_lk_device *sdev = dev_get_drvdata(dev);
+	u32 rate;
+	int ret;
+
+	ret = kstrtou32(buf, 0, &rate);
+	if (ret)
+		return ret;
+	ret = ares_retained_set_mipi_rate(sdev->retained, rate);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(mipi_rate);
+
+static ssize_t panel_fps_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	struct ares_lk_device *sdev = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(sdev->retained->panel_fps));
+}
+
+static ssize_t panel_fps_store(struct device *dev,
+			       struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct ares_lk_device *sdev = dev_get_drvdata(dev);
+	u32 fps;
+	int ret;
+
+	ret = kstrtou32(buf, 0, &fps);
+	if (ret)
+		return ret;
+	ret = ares_retained_set_panel_fps(sdev->retained, fps);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(panel_fps);
+
 static struct attribute *ares_lk_attrs[] = {
 	&dev_attr_retained_status.attr,
 	&dev_attr_direct_status.attr,
 	&dev_attr_panel_status.attr,
+	&dev_attr_dsi_diag.attr,
+	&dev_attr_te_sync.attr,
+	&dev_attr_mipi_rate.attr,
+	&dev_attr_panel_fps.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(ares_lk);

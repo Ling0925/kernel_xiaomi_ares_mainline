@@ -899,6 +899,7 @@ static struct ares_lk_device *ares_lk_device_create(struct drm_driver *drv,
 		mem->start, stride, format->format);
 	if (IS_ERR(sdev->retained))
 		return ERR_CAST(sdev->retained);
+	ares_retained_activate(&pdev->dev, sdev->retained);
 
 	/*
 	 * Modesetting
