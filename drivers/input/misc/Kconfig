@@ -992,4 +992,11 @@ config INPUT_STPMIC1_ONKEY
 	  To compile this driver as a module, choose M here: the
 	  module will be called stpmic1_onkey.
 
+config INPUT_ARES_MT6893_FP
+	tristate "Xiaomi Redmi K40 Gaming (ares) FPC fingerprint bridge"
+	depends on SPI && OF
+	help
+	  Say Y or M to enable the FPC1542SA fingerprint SPI/platform sysfs
+	  bridge for Xiaomi Redmi K40 Gaming (MT6893).
+
 endif

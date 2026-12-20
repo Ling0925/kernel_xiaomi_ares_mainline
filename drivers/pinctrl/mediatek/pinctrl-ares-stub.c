@@ -324,8 +324,11 @@ static int ares_eint_gpio(void *data, unsigned long hwirq,
 {
 	struct ares_pinctrl *priv = data;
 
-	/* Only these two pad configurations are established for r37. */
-	if (hwirq != 21 && hwirq != 24)
+	/* Virtual PMIC EINT 222 has no physical GPIO pin. */
+	if (hwirq == 222)
+		return -EOPNOTSUPP;
+	/* Real GPIO EINTs: 15 (fingerprint), 21 (touch), 24 (MT6360). */
+	if (hwirq != 15 && hwirq != 21 && hwirq != 24)
 		return -EINVAL;
 	*pin = hwirq;
 	*chip = &priv->gc;
@@ -336,6 +339,8 @@ static int ares_eint_state(void *data, unsigned long hwirq)
 {
 	struct ares_pinctrl *priv = data;
 
+	if (hwirq >= ARES_NPINS)
+		return 0;
 	return ares_gpio_get(&priv->gc, hwirq);
 }
 
@@ -343,6 +348,12 @@ static int ares_eint_input(void *data, unsigned long hwirq)
 {
 	struct ares_pinctrl *priv = data;
 
+	if (hwirq == 222)
+		return 0;
+	if (hwirq == 15) {
+		ares_gpio_dir_in(&priv->gc, hwirq);
+		return 0;
+	}
 	if (hwirq != 21 && hwirq != 24)
 		return -EINVAL;
 	ares_gpio_dir_in(&priv->gc, hwirq);
