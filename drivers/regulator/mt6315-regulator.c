@@ -209,6 +209,9 @@ static const struct of_device_id mt6315_of_match[] = {
 		.compatible = "xiaomi,ares-mt6315-gpu",
 	},
 	{
+		.compatible = "xiaomi,ares-mt6315-cpu",
+	},
+	{
 		.compatible = "mediatek,mt6315-regulator",
 	}, {
 		/* sentinel */
@@ -227,9 +230,13 @@ static int mt6315_regulator_probe(struct spmi_device *pdev)
 	struct mt6315_regulator_info *gpu_info;
 	bool ares_gpu = of_device_is_compatible(dev->of_node,
 					      "xiaomi,ares-mt6315-gpu");
+	bool ares_cpu = of_device_is_compatible(dev->of_node,
+					      "xiaomi,ares-mt6315-cpu");
 	int i;
 
 	if (ares_gpu && pdev->usid != MT6315_SP)
+		return -ENODEV;
+	if (ares_cpu && pdev->usid != MT6315_PP)
 		return -ENODEV;
 
 	regmap = devm_regmap_init_spmi_ext(pdev, &mt6315_regmap_config);
@@ -262,17 +269,55 @@ static int mt6315_regulator_probe(struct spmi_device *pdev)
 
 	chip->dev = dev;
 	chip->regmap = regmap;
-	chip->ares_gpu = ares_gpu;
+	chip->ares_gpu = ares_gpu || ares_cpu;
 	dev_set_drvdata(dev, chip);
 
 	config.dev = dev;
 	config.regmap = regmap;
 	if (ares_gpu) {
+		struct device_node *regs_np, *vb3_np;
+
 		gpu_info = devm_kmemdup(dev, &mt6315_regulators[MT6315_VBUCK1],
 					 sizeof(*gpu_info), GFP_KERNEL);
 		if (!gpu_info)
 			return -ENOMEM;
 		gpu_info->desc.supply_name = "vsram";
+		gpu_info->desc.enable_time = 240;
+		config.driver_data = init_data;
+		rdev = devm_regulator_register(dev, &gpu_info->desc, &config);
+		if (IS_ERR(rdev))
+			return PTR_ERR(rdev);
+
+		regs_np = of_get_child_by_name(dev->of_node, "regulators");
+		vb3_np = regs_np ? of_get_child_by_name(regs_np, "vbuck3") : NULL;
+		if (vb3_np) {
+			struct mt6315_regulator_info *cpu2_info;
+
+			cpu2_info = devm_kmemdup(dev,
+						 &mt6315_regulators[MT6315_VBUCK3],
+						 sizeof(*cpu2_info), GFP_KERNEL);
+			if (cpu2_info) {
+				cpu2_info->desc.ramp_delay = 5000;
+				cpu2_info->desc.enable_time = 240;
+				rdev = devm_regulator_register(dev,
+							       &cpu2_info->desc,
+							       &config);
+				if (IS_ERR(rdev))
+					dev_err(dev,
+						"ares vproc2 (vbuck3) reg failed: %ld\n",
+						PTR_ERR(rdev));
+			}
+			of_node_put(vb3_np);
+		}
+		of_node_put(regs_np);
+		return 0;
+	}
+	if (ares_cpu) {
+		gpu_info = devm_kmemdup(dev, &mt6315_regulators[MT6315_VBUCK1],
+					 sizeof(*gpu_info), GFP_KERNEL);
+		if (!gpu_info)
+			return -ENOMEM;
+		gpu_info->desc.ramp_delay = 5000;
 		gpu_info->desc.enable_time = 240;
 		config.driver_data = init_data;
 		rdev = devm_regulator_register(dev, &gpu_info->desc, &config);

@@ -165,6 +165,12 @@ static bool ares_vusb_read_allowed(u32 addr)
 	case MT6359P_RG_LDO_VSRAM_OTHERS_EN_ADDR:
 	case MT6359P_DA_VSRAM_OTHERS_B_EN_ADDR:
 	case MT6359P_RG_LDO_VSRAM_OTHERS_VOSEL_ADDR:
+	case MT6359P_RG_LDO_VSRAM_PROC1_EN_ADDR:
+	case MT6359P_DA_VSRAM_PROC1_B_EN_ADDR:
+	case MT6359P_RG_LDO_VSRAM_PROC1_VOSEL_ADDR:
+	case MT6359P_RG_LDO_VSRAM_PROC2_EN_ADDR:
+	case MT6359P_DA_VSRAM_PROC2_B_EN_ADDR:
+	case MT6359P_RG_LDO_VSRAM_PROC2_VOSEL_ADDR:
 	case MT6359P_LDO_VCN13_CON0:
 	case MT6359P_LDO_VCN13_MON:
 	case MT6359P_LDO_VCN18_CON0:
@@ -686,6 +692,116 @@ static const struct regulator_desc ares_vsram_desc = {
 	.enable_time = 240,
 };
 
+static int ares_vsram_proc1_enable(struct regulator_dev *rdev)
+{
+	return ares_vsram_update(rdev, MT6359P_RG_LDO_VSRAM_PROC1_EN_ADDR,
+				BIT(0), BIT(0));
+}
+
+static int ares_vsram_proc1_disable(struct regulator_dev *rdev)
+{
+	return ares_vsram_update(rdev, MT6359P_RG_LDO_VSRAM_PROC1_EN_ADDR,
+				BIT(0), 0);
+}
+
+static int ares_vsram_proc1_is_enabled(struct regulator_dev *rdev)
+{
+	return ares_vsram_read(rdev, MT6359P_DA_VSRAM_PROC1_B_EN_ADDR, BIT(0));
+}
+
+static int ares_vsram_proc1_get_voltage_sel(struct regulator_dev *rdev)
+{
+	return ares_vsram_read(rdev, MT6359P_RG_LDO_VSRAM_PROC1_VOSEL_ADDR,
+			      MT6359_RG_LDO_VSRAM_PROC1_VOSEL_MASK);
+}
+
+static int ares_vsram_proc1_set_voltage_sel(struct regulator_dev *rdev,
+					    unsigned int selector)
+{
+	if (selector > 0x6f)
+		return -EINVAL;
+	return ares_vsram_update(rdev, MT6359P_RG_LDO_VSRAM_PROC1_VOSEL_ADDR,
+				MT6359_RG_LDO_VSRAM_PROC1_VOSEL_MASK, selector);
+}
+
+static const struct regulator_ops ares_vsram_proc1_ops = {
+	.enable = ares_vsram_proc1_enable,
+	.disable = ares_vsram_proc1_disable,
+	.is_enabled = ares_vsram_proc1_is_enabled,
+	.get_voltage_sel = ares_vsram_proc1_get_voltage_sel,
+	.set_voltage_sel = ares_vsram_proc1_set_voltage_sel,
+	.list_voltage = regulator_list_voltage_linear,
+	.map_voltage = regulator_map_voltage_linear,
+	.set_voltage_time_sel = regulator_set_voltage_time_sel,
+};
+
+static const struct regulator_desc ares_vsram_proc1_desc = {
+	.name = "ares-vsram-proc1",
+	.ops = &ares_vsram_proc1_ops,
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.n_voltages = 0x70,
+	.min_uV = 500000,
+	.uV_step = 6250,
+	.ramp_delay = 5000,
+	.enable_time = 240,
+};
+
+static int ares_vsram_proc2_enable(struct regulator_dev *rdev)
+{
+	return ares_vsram_update(rdev, MT6359P_RG_LDO_VSRAM_PROC2_EN_ADDR,
+				BIT(0), BIT(0));
+}
+
+static int ares_vsram_proc2_disable(struct regulator_dev *rdev)
+{
+	return ares_vsram_update(rdev, MT6359P_RG_LDO_VSRAM_PROC2_EN_ADDR,
+				BIT(0), 0);
+}
+
+static int ares_vsram_proc2_is_enabled(struct regulator_dev *rdev)
+{
+	return ares_vsram_read(rdev, MT6359P_DA_VSRAM_PROC2_B_EN_ADDR, BIT(0));
+}
+
+static int ares_vsram_proc2_get_voltage_sel(struct regulator_dev *rdev)
+{
+	return ares_vsram_read(rdev, MT6359P_RG_LDO_VSRAM_PROC2_VOSEL_ADDR,
+			      MT6359_RG_LDO_VSRAM_PROC2_VOSEL_MASK);
+}
+
+static int ares_vsram_proc2_set_voltage_sel(struct regulator_dev *rdev,
+					    unsigned int selector)
+{
+	if (selector > 0x6f)
+		return -EINVAL;
+	return ares_vsram_update(rdev, MT6359P_RG_LDO_VSRAM_PROC2_VOSEL_ADDR,
+				MT6359_RG_LDO_VSRAM_PROC2_VOSEL_MASK, selector);
+}
+
+static const struct regulator_ops ares_vsram_proc2_ops = {
+	.enable = ares_vsram_proc2_enable,
+	.disable = ares_vsram_proc2_disable,
+	.is_enabled = ares_vsram_proc2_is_enabled,
+	.get_voltage_sel = ares_vsram_proc2_get_voltage_sel,
+	.set_voltage_sel = ares_vsram_proc2_set_voltage_sel,
+	.list_voltage = regulator_list_voltage_linear,
+	.map_voltage = regulator_map_voltage_linear,
+	.set_voltage_time_sel = regulator_set_voltage_time_sel,
+};
+
+static const struct regulator_desc ares_vsram_proc2_desc = {
+	.name = "ares-vsram-proc2",
+	.ops = &ares_vsram_proc2_ops,
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.n_voltages = 0x70,
+	.min_uV = 500000,
+	.uV_step = 6250,
+	.ramp_delay = 5000,
+	.enable_time = 240,
+};
+
 struct ares_vcn_registers {
 	u32 control;
 	u32 status;
@@ -1170,6 +1286,42 @@ static int ares_vusb_probe(struct platform_device *pdev)
 			dev_err(&pdev->dev,
 				"GPU VSRAM registration failed: %ld; VUSB retained\n",
 				PTR_ERR(vsram_rdev));
+	}
+
+	{
+		static const struct {
+			const char *child;
+			const struct regulator_desc *desc;
+		} cpu_vsrams[] = {
+			{ "vsram-proc1", &ares_vsram_proc1_desc },
+			{ "vsram-proc2", &ares_vsram_proc2_desc },
+		};
+		int i;
+
+		for (i = 0; i < ARRAY_SIZE(cpu_vsrams); i++) {
+			struct device_node *cn;
+			struct regulator_config ccfg = {};
+
+			cn = of_get_child_by_name(pdev->dev.of_node,
+						  cpu_vsrams[i].child);
+			if (!cn)
+				continue;
+			ccfg.dev = &pdev->dev;
+			ccfg.of_node = cn;
+			ccfg.driver_data = vusb;
+			ccfg.init_data = of_get_regulator_init_data(
+				&pdev->dev, cn, cpu_vsrams[i].desc);
+			if (ccfg.init_data) {
+				vsram_rdev = devm_regulator_register(
+					&pdev->dev, cpu_vsrams[i].desc, &ccfg);
+				if (IS_ERR(vsram_rdev))
+					dev_err(&pdev->dev,
+						"%s registration failed: %ld\n",
+						cpu_vsrams[i].desc->name,
+						PTR_ERR(vsram_rdev));
+			}
+			of_node_put(cn);
+		}
 	}
 
 registered:
