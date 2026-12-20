@@ -1319,12 +1319,26 @@ static void rpc_msg_handler(struct port_t *port, struct sk_buff *skb)
 /*
  * define character device operation for rpc_u
  */
+static __poll_t rpc_dev_poll(struct file *fp, struct poll_table_struct *poll)
+{
+	struct port_t *port = fp->private_data;
+	__poll_t mask = 0;
+
+	poll_wait(fp, &port->rx_wq, poll);
+	if (!skb_queue_empty(&port->rx_skb_list))
+		mask |= EPOLLIN | EPOLLRDNORM;
+	if (port_write_room_to_md(port) > 0)
+		mask |= EPOLLOUT | EPOLLWRNORM;
+	return mask;
+}
+
 static const struct file_operations rpc_dev_fops = {
 	.owner = THIS_MODULE,
 	.open = &port_dev_open, /*use default API*/
 	.read = &port_dev_read, /*use default API*/
 	.write = &port_dev_write, /*use default API*/
 	.release = &port_dev_close,/*use default API*/
+	.poll = &rpc_dev_poll,
 };
 static int port_rpc_init(struct port_t *port)
 {

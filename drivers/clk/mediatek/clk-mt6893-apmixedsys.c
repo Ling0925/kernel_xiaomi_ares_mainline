@@ -91,6 +91,18 @@ static const struct mtk_pll_data ares_mfg_plls[] = {
 	    0, BIT(0), 32, 0x31c, 0x040, 0x00c, 0, 0x320),
 	PLL(2, "apll2", 0x32c, 0x33c, 0,
 	    0, BIT(0), 32, 0x330, 0x044, 0x00c, 5, 0x334),
+	PLL(3, "armpll_ll", 0x208, 0x214, 0,
+	    PLL_AO, BIT(0), 22, 0x20c, 0, 0, 0, 0x20c),
+	PLL(4, "armpll_bl0", 0x218, 0x224, 0,
+	    PLL_AO, BIT(0), 22, 0x21c, 0, 0, 0, 0x21c),
+	PLL(5, "armpll_bl1", 0x228, 0x234, 0,
+	    PLL_AO, BIT(0), 22, 0x22c, 0, 0, 0, 0x22c),
+	PLL(6, "armpll_bl2", 0x238, 0x244, 0,
+	    PLL_AO, BIT(0), 22, 0x23c, 0, 0, 0, 0x23c),
+	PLL(7, "armpll_bl3", 0x248, 0x254, 0,
+	    PLL_AO, BIT(0), 22, 0x24c, 0, 0, 0, 0x24c),
+	PLL(8, "ccipll", 0x258, 0x264, 0,
+	    PLL_AO, BIT(0), 22, 0x25c, 0, 0, 0, 0x25c),
 };
 
 struct mt6893_pll_desc {
