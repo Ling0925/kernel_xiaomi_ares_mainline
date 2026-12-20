@@ -2,13 +2,16 @@
 /* LK-retained MT6893 command-mode scanout. No cold-start support. */
 #include <linux/iopoll.h>
 #include <linux/delay.h>
+#include <linux/mutex.h>
 
 struct ares_retained {
 	void __iomem *dsi, *dsc, *mmsys, *mutex, *rdma, *ovl[2], *larb[2];
 	bool dsi_active;
 	int fault;
 	u64 frames;
-	u32 scanout_address, scanout_pitch;
+	struct mutex dsi_lock;
+	u32 scanout_address, scanout_pitch, scanout_format;
+	u32 brightness;
 	bool direct;
 	bool panel_on, fresh_frame;
 	u64 panel_on_count, panel_off_count;
@@ -107,7 +110,10 @@ static struct ares_retained *ares_retained_init(struct device *dev,
 		return ERR_PTR(-ENODEV);
 	r->dsi_active = !!(readl(r->dsi + 0x10) & BIT(1));
 	r->scanout_address = fb;
+	mutex_init(&r->dsi_lock);
 	r->scanout_pitch = pitch;
+	r->scanout_format = DRM_FORMAT_ARGB8888;
+	r->brightness = 1023;
 	r->panel_on = true;
 	dev_info(dev, "retained DSI0/DSC top OVL0 layer1 mutex0 fb=%pa\n", &fb);
 	return r;
@@ -175,17 +181,70 @@ static int ares_retained_frame(struct ares_retained *r)
 	return ret;
 }
 
+
+static int ares_retained_send_brightness_locked(struct ares_retained *r, u32 level)
+{
+	u32 status, payload;
+	int ret;
+
+	if (level > 2047)
+		level = 2047;
+	if (!r->panel_on || r->fault)
+		return 0;
+	ret = ares_retained_quiesce(r);
+	if (ret)
+		return ret;
+	if (!r->dsi_active) {
+		writel(readl(r->dsi + 0x10) | BIT(1), r->dsi + 0x10);
+		r->dsi_active = true;
+	}
+	status = readl(r->dsi + 0x0c);
+	writel(status & ~(BIT(1) | BIT(4) | BIT(12) | BIT(14)), r->dsi + 0x0c);
+	/* MIPI DSI DCS Long Write (0x39), 3 bytes: {0x51, hi, lo} */
+	payload = 0x51U | (((level >> 8) & 0xffU) << 8) | ((level & 0xffU) << 16);
+	writel(0x00033902U, r->dsi + 0x200);
+	writel(payload, r->dsi + 0x204);
+	writel(2, r->dsi + 0x60);
+	wmb();
+	writel(0, r->dsi + 0x00);
+	writel(1, r->dsi + 0x00);
+	ret = readl_poll_timeout(r->dsi + 0x0c, status,
+				 (status & BIT(1)) && !(status & BIT(31)), 100, 100000);
+	if (!ret && (status & (BIT(12) | BIT(14))))
+		ret = -EIO;
+	if (!ret)
+		ret = ares_retained_quiesce(r);
+	return ret;
+}
+
+static int ares_retained_set_brightness(struct ares_retained *r, u32 level)
+{
+	int ret;
+
+	if (level > 2047)
+		level = 2047;
+	mutex_lock(&r->dsi_lock);
+	r->brightness = level;
+	ret = ares_retained_send_brightness_locked(r, level);
+	mutex_unlock(&r->dsi_lock);
+	return ret;
+}
+
 static int ares_retained_panel(struct ares_retained *r, bool on)
 {
 	u32 status;
-	int ret = ares_retained_quiesce(r);
+	int ret;
 
+	mutex_lock(&r->dsi_lock);
+	ret = ares_retained_quiesce(r);
 	if (ret)
-		return ret;
+		goto out;
 	if (r->panel_on == on)
-		return 0;
-	if (on && !r->fresh_frame)
-		return -EINVAL;
+		goto out;
+	if (on && !r->fresh_frame) {
+		ret = -EINVAL;
+		goto out;
+	}
 	if (!r->dsi_active) {
 		writel(readl(r->dsi + 0x10) | BIT(1), r->dsi + 0x10);
 		r->dsi_active = true;
@@ -205,23 +264,41 @@ static int ares_retained_panel(struct ares_retained *r, bool on)
 		ret = ares_retained_quiesce(r);
 	if (ret) {
 		r->fault = ret;
-		return ret;
+		goto out;
 	}
 	usleep_range(10000, 11000);
 	r->panel_on = on;
 	if (on) {
 		r->panel_on_count++;
+		if (r->brightness > 0)
+			ares_retained_send_brightness_locked(r, r->brightness);
 	} else {
 		r->panel_off_count++;
 		r->fresh_frame = false;
 	}
-	return 0;
+out:
+	mutex_unlock(&r->dsi_lock);
+	return ret;
 }
 
 static int ares_retained_set_address(struct ares_retained *r, u32 address,
-				     u32 pitch, bool opaque)
+				     u32 pitch, u32 format, bool opaque)
 {
-	u32 con = opaque ? 0x20ff : 0x21ff;
+	u32 con;
+	/* Same 32-bit CLRFMT/BYTE_SWAP mapping as upstream mtk_disp_ovl. */
+	switch (format) {
+	case DRM_FORMAT_XRGB8888:
+	case DRM_FORMAT_ARGB8888:
+		con = 2 << 12;
+		break;
+	case DRM_FORMAT_XBGR8888:
+	case DRM_FORMAT_ABGR8888:
+		con = (2 << 12) | BIT(24);
+		break;
+	default:
+		return -EINVAL;
+	}
+	con |= opaque ? 0xff : 0x1ff;
 	u32 stride = pitch | (opaque ? BIT(28) : 0);
 
 	writel(con, r->ovl[0] + 0x50);
@@ -235,16 +312,18 @@ static int ares_retained_set_address(struct ares_retained *r, u32 address,
 }
 
 static int ares_retained_scanout(struct ares_retained *r, u32 address,
-				  u32 pitch, bool opaque)
+				  u32 pitch, u32 format, bool opaque)
 {
-	int ret = ares_retained_quiesce(r);
+	int ret;
 
+	mutex_lock(&r->dsi_lock);
+	ret = ares_retained_quiesce(r);
 	if (ret)
-		return ret;
+		goto out;
 	/* XR24 has undefined X bytes: constant blending must ignore pixel alpha. */
-	ret = ares_retained_set_address(r, address, pitch, opaque);
+	ret = ares_retained_set_address(r, address, pitch, format, opaque);
 	if (ret)
-		return ret;
+		goto out;
 	ret = ares_retained_frame(r);
 	if (!ret)
 		ret = ares_retained_quiesce(r);
@@ -252,23 +331,31 @@ static int ares_retained_scanout(struct ares_retained *r, u32 address,
 		r->frames++;
 		r->scanout_address = address;
 		r->scanout_pitch = pitch;
+		r->scanout_format = format;
 		r->direct = opaque;
 		r->fresh_frame = true;
 	}
+out:
+	mutex_unlock(&r->dsi_lock);
 	return ret;
 }
 
 static int ares_retained_restore(struct ares_retained *r)
 {
-	int ret = ares_retained_quiesce(r);
+	int ret;
 
+	mutex_lock(&r->dsi_lock);
+	ret = ares_retained_quiesce(r);
 	if (ret)
-		return ret;
-	ret = ares_retained_set_address(r, 0x78016000, 4320, false);
+		goto out;
+	ret = ares_retained_set_address(r, 0x78016000, 4320, DRM_FORMAT_ARGB8888, false);
 	if (!ret) {
 		r->scanout_address = 0x78016000;
 		r->scanout_pitch = 4320;
+		r->scanout_format = DRM_FORMAT_ARGB8888;
 		r->direct = false;
 	}
+out:
+	mutex_unlock(&r->dsi_lock);
 	return ret;
 }

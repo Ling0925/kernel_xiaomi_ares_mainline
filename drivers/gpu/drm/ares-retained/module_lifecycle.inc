@@ -14,10 +14,10 @@ static ssize_t direct_status_show(struct device *dev,
 	struct ares_lk_device *sdev = dev_get_drvdata(dev);
 	struct ares_retained *r = sdev->retained;
 
-	return sysfs_emit(buf, "mode=%s address=%#x pitch=%u completed_frames=%llu fault=%d\n",
+	return sysfs_emit(buf, "mode=%s address=%#x pitch=%u format=%#x completed_frames=%llu fault=%d\n",
 		READ_ONCE(r->direct) ? "dma-direct" : "lk-retained",
 		READ_ONCE(r->scanout_address), READ_ONCE(r->scanout_pitch),
-		READ_ONCE(r->frames), READ_ONCE(r->fault));
+		READ_ONCE(r->scanout_format), READ_ONCE(r->frames), READ_ONCE(r->fault));
 }
 static DEVICE_ATTR_RO(direct_status);
 static ssize_t panel_status_show(struct device *dev,

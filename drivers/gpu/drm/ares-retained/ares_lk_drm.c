@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include <linux/aperture.h>
+#include <linux/backlight.h>
 #include <linux/dma-fence.h>
 #include <linux/dma-direct.h>
 #include <linux/dma-mapping.h>
@@ -223,7 +224,8 @@ struct ares_lk_device {
 #endif
 
 	/* modesetting */
-	u32 formats[DRM_SYSFB_PLANE_NFORMATS(1)];
+	u32 formats[4];
+	struct backlight_device *backlight;
 	struct drm_plane primary_plane;
 	struct drm_crtc crtc;
 	struct drm_encoder encoder;
@@ -557,7 +559,11 @@ static int ares_framebuffer_layout(struct drm_framebuffer *fb,
 	struct drm_gem_object *obj = drm_gem_fb_get_obj(fb, 0);
 	struct drm_gem_dma_object *dma_obj;
 
-	if (!obj || fb->format->format != DRM_FORMAT_XRGB8888 ||
+	if (!obj ||
+	    (fb->format->format != DRM_FORMAT_XRGB8888 &&
+	     fb->format->format != DRM_FORMAT_ARGB8888 &&
+	     fb->format->format != DRM_FORMAT_XBGR8888 &&
+	     fb->format->format != DRM_FORMAT_ABGR8888) ||
 	    fb->modifier != DRM_FORMAT_MOD_LINEAR)
 		return -EINVAL;
 	dma_obj = to_drm_gem_dma_obj(obj);
@@ -608,7 +614,7 @@ static void ares_plane_update(struct drm_plane *plane, struct drm_atomic_state *
 	}
 	drm_framebuffer_get(new_state->fb);
 	sdev->pending_fb = new_state->fb;
-	ret = ares_retained_scanout(sdev->retained, address, pitch, true);
+	ret = ares_retained_scanout(sdev->retained, address, pitch, new_state->fb->format->format, true);
 	if (!ret) {
 		ares_release_scanout(sdev);
 		sdev->scanout_fb = sdev->pending_fb;
@@ -758,6 +764,32 @@ static const struct drm_mode_config_funcs ares_lk_mode_config_funcs = {
  * Init / Cleanup
  */
 
+
+static int ares_backlight_update_status(struct backlight_device *bl)
+{
+	struct ares_lk_device *sdev = bl_get_data(bl);
+	int level = backlight_get_brightness(bl);
+	int idx, ret;
+
+	if (!drm_dev_enter(&sdev->sysfb.dev, &idx))
+		return -ENODEV;
+	ret = ares_retained_set_brightness(sdev->retained, (u32)level);
+	drm_dev_exit(idx);
+	return ret;
+}
+
+static int ares_backlight_get_brightness(struct backlight_device *bl)
+{
+	struct ares_lk_device *sdev = bl_get_data(bl);
+
+	return (int)READ_ONCE(sdev->retained->brightness);
+}
+
+static const struct backlight_ops ares_backlight_ops = {
+	.update_status = ares_backlight_update_status,
+	.get_brightness = ares_backlight_get_brightness,
+};
+
 static struct ares_lk_device *ares_lk_device_create(struct drm_driver *drv,
 							struct platform_device *pdev)
 {
@@ -886,7 +918,10 @@ static struct ares_lk_device *ares_lk_device_create(struct drm_driver *drv,
 	/* Primary plane */
 
 	sdev->formats[0] = DRM_FORMAT_XRGB8888;
-	nformats = 1;
+	sdev->formats[1] = DRM_FORMAT_ARGB8888;
+	sdev->formats[2] = DRM_FORMAT_XBGR8888;
+	sdev->formats[3] = DRM_FORMAT_ABGR8888;
+	nformats = 4;
 
 	primary_plane = &sdev->primary_plane;
 	ret = drm_universal_plane_init(dev, primary_plane, 0, &ares_lk_primary_plane_funcs,
@@ -933,6 +968,21 @@ static struct ares_lk_device *ares_lk_device_create(struct drm_driver *drv,
 		return ERR_PTR(ret);
 
 	drm_mode_config_reset(dev);
+
+	{
+		struct backlight_properties bl_props = {
+			.type = BACKLIGHT_RAW,
+			.max_brightness = 2047,
+			.brightness = 1023,
+		};
+		sdev->backlight = devm_backlight_device_register(&pdev->dev,
+			"panel0-backlight", &pdev->dev, sdev, &ares_backlight_ops, &bl_props);
+		if (IS_ERR(sdev->backlight)) {
+			drm_warn(dev, "panel0-backlight registration failed: %ld\n",
+				 PTR_ERR(sdev->backlight));
+			sdev->backlight = NULL;
+		}
+	}
 
 	return sdev;
 }
