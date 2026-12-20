@@ -316,6 +316,10 @@ static int ares_vusb_write_locked(struct ares_vusb *vusb, u32 addr, u16 value)
 	if (addr != MT6359P_RG_LDO_VUSB_EN_0_ADDR &&
 	    addr != MT6359P_RG_LDO_VSRAM_OTHERS_EN_ADDR &&
 	    addr != MT6359P_RG_LDO_VSRAM_OTHERS_VOSEL_ADDR &&
+	    addr != MT6359P_RG_LDO_VSRAM_PROC1_EN_ADDR &&
+	    addr != MT6359P_RG_LDO_VSRAM_PROC1_VOSEL_ADDR &&
+	    addr != MT6359P_RG_LDO_VSRAM_PROC2_EN_ADDR &&
+	    addr != MT6359P_RG_LDO_VSRAM_PROC2_VOSEL_ADDR &&
 	    addr != MT6359P_LDO_VCN13_CON0 &&
 	    addr != MT6359P_LDO_VCN18_CON0 &&
 	    addr != MT6359P_RG_VCN13_VOSEL_ADDR &&
