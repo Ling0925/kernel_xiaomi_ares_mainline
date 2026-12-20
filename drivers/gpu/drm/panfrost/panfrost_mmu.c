@@ -12,6 +12,7 @@
 #include <linux/iopoll.h>
 #include <linux/io-pgtable.h>
 #include <linux/iommu.h>
+#include <linux/moduleparam.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/shmem_fs.h>
@@ -25,6 +26,11 @@
 
 #define mmu_write(dev, reg, data) writel(data, dev->iomem + reg)
 #define mmu_read(dev, reg) readl(dev->iomem + reg)
+
+static bool force_nc;
+module_param(force_nc, bool, 0644);
+MODULE_PARM_DESC(force_nc,
+		 "Force non-cacheable Mali MMU page attributes (bypass L2 WB caching)");
 
 static u64 mair_to_memattr(u64 mair, bool coherent)
 {
@@ -40,7 +46,7 @@ static u64 mair_to_memattr(u64 mair, bool coherent)
 		 * or non-cacheable, we just choose non-cacheable. Device
 		 * memory is also translated to non-cacheable.
 		 */
-		if (!(outer & 3) || !(outer & 4) || !(inner & 4)) {
+		if (READ_ONCE(force_nc) || !(outer & 3) || !(outer & 4) || !(inner & 4)) {
 			out_attr = AS_MEMATTR_AARCH64_INNER_OUTER_NC |
 				   AS_MEMATTR_AARCH64_SH_MIDGARD_INNER |
 				   AS_MEMATTR_AARCH64_INNER_ALLOC_EXPL(false, false);
@@ -430,7 +436,7 @@ int panfrost_mmu_map(struct panfrost_gem_mapping *mapping)
 	struct drm_gem_object *obj = &shmem->base;
 	struct panfrost_device *pfdev = to_panfrost_device(obj->dev);
 	struct sg_table *sgt;
-	int prot = IOMMU_READ | IOMMU_WRITE | IOMMU_CACHE;
+	int prot = IOMMU_READ | IOMMU_WRITE | (READ_ONCE(force_nc) ? 0 : IOMMU_CACHE);
 
 	if (WARN_ON(mapping->active))
 		return 0;

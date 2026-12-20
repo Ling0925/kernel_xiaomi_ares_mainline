@@ -172,10 +172,12 @@ static void panfrost_gpu_init_quirks(struct panfrost_device *pfdev)
 		gpu_write(pfdev, GPU_JM_CONFIG, quirks);
 
 	dev_info_once(pfdev->dev,
-		      "quirks: SHADER_CONFIG %#x->%#x JM_CONFIG %#x->%#x L2_MMU_CONFIG %#x\n",
+		      "quirks: SHADER_CONFIG %#x->%#x JM_CONFIG %#x->%#x L2_MMU_CONFIG %#x COH_FEAT %#x COH_EN %#x\n",
 		      sc_orig, gpu_read(pfdev, GPU_SHADER_CONFIG),
 		      jm_orig, gpu_read(pfdev, GPU_JM_CONFIG),
-		      gpu_read(pfdev, GPU_L2_MMU_CONFIG));
+		      gpu_read(pfdev, GPU_L2_MMU_CONFIG),
+		      gpu_read(pfdev, GPU_COHERENCY_FEATURES),
+		      gpu_read(pfdev, 0x304));
 
 	/* Here goes platform specific quirks */
 	if (pfdev->comp->vendor_quirk)

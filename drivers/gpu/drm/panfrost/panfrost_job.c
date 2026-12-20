@@ -30,6 +30,26 @@ module_param(disable_flush_reduction, bool, 0644);
 MODULE_PARM_DESC(disable_flush_reduction,
 		 "Disable JS_CONFIG_ENABLE_FLUSH_REDUCTION to force full L2 clean+invalidate on every job");
 
+static unsigned long shader_mask;
+module_param(shader_mask, ulong, 0644);
+MODULE_PARM_DESC(shader_mask,
+		 "Optional override for JS_AFFINITY_NEXT shader core mask (0 = all present)");
+
+static bool sync_l2_flush;
+module_param(sync_l2_flush, bool, 0644);
+MODULE_PARM_DESC(sync_l2_flush,
+		 "Explicitly issue GPU_CMD_CLEAN_INV_CACHES and wait before signaling job fence");
+
+static bool single_slot;
+module_param(single_slot, bool, 0644);
+MODULE_PARM_DESC(single_slot,
+		 "Wait for JS_STATUS idle before submitting next job on a slot");
+
+static unsigned int l2_mmu_limit;
+module_param(l2_mmu_limit, uint, 0644);
+MODULE_PARM_DESC(l2_mmu_limit,
+		 "Optional override for GPU_L2_MMU_CONFIG (0 = leave default)");
+
 #define job_write(dev, reg, data) writel(data, dev->iomem + (reg))
 #define job_read(dev, reg) readl(dev->iomem + (reg))
 
@@ -143,6 +163,10 @@ static void panfrost_job_write_affinity(struct panfrost_device *pfdev,
 	 * multiple (2) coherent core groups
 	 */
 	affinity = pfdev->features.shader_present;
+	if (READ_ONCE(shader_mask))
+		affinity &= READ_ONCE(shader_mask);
+	if (!affinity)
+		affinity = pfdev->features.shader_present;
 
 	job_write(pfdev, JS_AFFINITY_NEXT_LO(js), lower_32_bits(affinity));
 	job_write(pfdev, JS_AFFINITY_NEXT_HI(js), upper_32_bits(affinity));
@@ -220,6 +244,16 @@ static int panfrost_job_hw_submit(struct panfrost_job *job, int js)
 	if (WARN_ON(job_read(pfdev, JS_COMMAND_NEXT(js)))) {
 		ret = -EBUSY;
 		goto put_pm;
+	}
+	if (READ_ONCE(single_slot)) {
+		u32 st;
+		readl_relaxed_poll_timeout_atomic(pfdev->iomem + JS_STATUS(js),
+						  st, !st, 5, 20000);
+	}
+	{
+		u32 lim = READ_ONCE(l2_mmu_limit);
+		if (lim && readl(pfdev->iomem + GPU_L2_MMU_CONFIG) != lim)
+			writel(lim, pfdev->iomem + GPU_L2_MMU_CONFIG);
 	}
 	panfrost_devfreq_record_busy(&pfdev->pfdevfreq);
 
@@ -510,6 +544,23 @@ static void panfrost_job_handle_done(struct panfrost_device *pfdev,
 	 * happen when we receive the DONE interrupt while doing a GPU reset).
 	 */
 	job->jc = 0;
+	if (READ_ONCE(sync_l2_flush)) {
+		u32 orig_mask = readl(pfdev->iomem + GPU_INT_MASK);
+		u32 raw = 0;
+
+		writel(orig_mask & ~GPU_IRQ_CLEAN_CACHES_COMPLETED,
+		       pfdev->iomem + GPU_INT_MASK);
+		writel(GPU_IRQ_CLEAN_CACHES_COMPLETED,
+		       pfdev->iomem + GPU_INT_CLEAR);
+		writel(GPU_CMD_CLEAN_INV_CACHES, pfdev->iomem + GPU_CMD);
+		readl_relaxed_poll_timeout_atomic(pfdev->iomem + GPU_INT_RAWSTAT,
+						  raw,
+						  raw & GPU_IRQ_CLEAN_CACHES_COMPLETED,
+						  1, 5000);
+		writel(GPU_IRQ_CLEAN_CACHES_COMPLETED,
+		       pfdev->iomem + GPU_INT_CLEAR);
+		writel(orig_mask, pfdev->iomem + GPU_INT_MASK);
+	}
 	panfrost_mmu_as_put(pfdev, job->mmu);
 	panfrost_devfreq_record_idle(&pfdev->pfdevfreq);
 

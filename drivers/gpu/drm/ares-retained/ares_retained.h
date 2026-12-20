@@ -43,6 +43,7 @@ struct ares_retained {
 	bool te_sync;
 	bool dsc_force_commit;
 	bool cklp_off;
+	bool scanout_fixed;
 	u32 mipi_rate_mbps;
 	u32 panel_fps;
 	u32 last_frame_us;
@@ -746,6 +747,12 @@ static int ares_retained_scanout(struct ares_retained *r, u32 address,
 	ret = ares_retained_quiesce(r);
 	if (ret)
 		goto out;
+	if (READ_ONCE(r->scanout_fixed)) {
+		address = 0x78016000;
+		pitch = 4320;
+		format = DRM_FORMAT_ARGB8888;
+		opaque = false;
+	}
 	/* XR24 has undefined X bytes: constant blending must ignore pixel alpha. */
 	ret = ares_retained_set_address(r, address, pitch, format, opaque);
 	if (ret)
@@ -822,6 +829,10 @@ static int ares_retained_tune(struct ares_retained *r, const char *cmd)
 		writel(0x437d0346U, r->rdma + 0x34);
 	} else if (!strcmp(cmd, "mipi_ssc=0") && r->mipi_tx) {
 		writel(0, r->mipi_tx + 0x34);
+	} else if (!strcmp(cmd, "scanout_fixed=1")) {
+		WRITE_ONCE(r->scanout_fixed, true);
+	} else if (!strcmp(cmd, "scanout_fixed=0")) {
+		WRITE_ONCE(r->scanout_fixed, false);
 	} else {
 		ret = -EINVAL;
 	}
