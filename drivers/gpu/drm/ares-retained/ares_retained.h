@@ -8,8 +8,9 @@
 #include <linux/mutex.h>
 #include <linux/of_irq.h>
 
-/* Forward declaration from built-in focaltech-spi-ares.c */
+/* Forward declarations from built-in focaltech-spi-ares.c */
 extern void ares_fts_panel_state(bool on);
+extern void ares_fts_set_fps(u32 fps);
 
 struct ares_retained {
 	void __iomem *dsi, *dsc, *mmsys, *mutex, *rdma, *ovl[2], *larb[2];
@@ -498,8 +499,10 @@ static int ares_retained_apply_panel_fps_locked(struct ares_retained *r, u32 fps
 		ret = ares_retained_dcs_write_locked(r, dcs_page1, sizeof(dcs_page1));
 	if (!ret)
 		ret = ares_retained_dcs_write_locked(r, c3, 8);
-	if (!ret)
+	if (!ret) {
 		r->panel_fps = fps;
+		ares_fts_set_fps(fps);
+	}
 	return ret;
 }
 
@@ -570,6 +573,7 @@ static int ares_retained_set_panel_fps(struct ares_retained *r, u32 fps)
 	mutex_lock(&r->dsi_lock);
 	if (!r->panel_on || r->fault) {
 		r->panel_fps = fps;
+		ares_fts_set_fps(fps);
 		ret = 0;
 		goto out;
 	}

@@ -34,6 +34,11 @@
 #define FTS_REG_CHIP_ID		0xA3
 #define FTS_REG_FW_VER		0xA6
 #define FTS_REG_POINTS		0x01
+#define FTS_REG_REPORT_RATE	0x88
+#define FTS_REG_FPS_SYNC	0x8A
+#define FTS_FPS_CMD_60		0x3C
+#define FTS_FPS_CMD_120		0x78
+#define FTS_REPORT_RATE_480	0x30
 
 #define GPIO_PHYS		0x10005000UL
 #define GPIO_MAP_SIZE		0x1000
@@ -65,12 +70,22 @@ struct fts_ares {
 	struct regulator *vdd;
 	struct regulator *vcc_i2c;
 	struct work_struct resume_work;
+	struct work_struct fps_work;
+	u8 fps_cmd;
 	bool irq_mode;
 	bool suspended;
 };
 
+void ares_fts_panel_state(bool on);
+void ares_fts_set_fps(u32 fps);
+
 static DEFINE_MUTEX(ares_fts_global_lock);
 static struct fts_ares *ares_fts_global;
+static u8 ares_fts_pending_fps_cmd = FTS_FPS_CMD_60;
+
+static void fts_release_all(struct fts_ares *ts);
+static int fts_identify(struct fts_ares *ts);
+static void fts_tp_state_recovery(struct fts_ares *ts);
 
 static void crckermit(const u8 *data, u32 len, u16 *crc_out)
 {
@@ -301,10 +316,21 @@ static irqreturn_t fts_interrupt(int irq, void *data)
 
 	memset(buf, 0xff, sizeof(buf));
 	ret = fts_read(ts, FTS_REG_POINTS, buf + 1, sizeof(buf) - 1);
-	if (!ret)
+	if (!ret) {
+		if ((buf[2] & 0x0f) == 0x0f &&
+		    buf[2] == 0xff && buf[3] == 0xff &&
+		    buf[4] == 0xff && buf[5] == 0xff && buf[6] == 0xff) {
+			dev_info_ratelimited(&ts->spi->dev,
+					     "FT3658U recovery (0xff packet), fps=%#x\n",
+					     READ_ONCE(ts->fps_cmd));
+			fts_release_all(ts);
+			fts_tp_state_recovery(ts);
+			return IRQ_HANDLED;
+		}
 		fts_report(ts, buf);
-	else
+	} else {
 		dev_err_ratelimited(&ts->spi->dev, "touch report failed: %d\n", ret);
+	}
 	return IRQ_HANDLED;
 }
 
@@ -403,6 +429,34 @@ static void fts_release_all(struct fts_ares *ts)
 	input_sync(ts->input);
 }
 
+static void fts_tp_state_recovery(struct fts_ares *ts)
+{
+	u8 cmd = READ_ONCE(ts->fps_cmd);
+
+	if (!cmd)
+		cmd = FTS_FPS_CMD_60;
+	(void)fts_identify(ts);
+	if (!fts_write_reg(ts, FTS_REG_FPS_SYNC, cmd))
+		dev_info(&ts->spi->dev, "FT3658U sync fps=%#x\n", cmd);
+	if (!fts_write_reg(ts, FTS_REG_REPORT_RATE, FTS_REPORT_RATE_480))
+		dev_dbg(&ts->spi->dev, "FT3658U report rate 480Hz\n");
+}
+
+static void fts_fps_work(struct work_struct *work)
+{
+	struct fts_ares *ts = container_of(work, struct fts_ares, fps_work);
+	u8 cmd;
+
+	mutex_lock(&ares_fts_global_lock);
+	if (!ts->suspended) {
+		cmd = READ_ONCE(ts->fps_cmd);
+		if (!fts_write_reg(ts, FTS_REG_FPS_SYNC, cmd))
+			dev_info(&ts->spi->dev, "FT3658U fps updated to %#x\n", cmd);
+		(void)fts_write_reg(ts, FTS_REG_REPORT_RATE, FTS_REPORT_RATE_480);
+	}
+	mutex_unlock(&ares_fts_global_lock);
+}
+
 static void fts_resume_work(struct work_struct *work)
 {
 	struct fts_ares *ts = container_of(work, struct fts_ares, resume_work);
@@ -412,13 +466,35 @@ static void fts_resume_work(struct work_struct *work)
 		fts_reset(ts);
 		(void)fts_write_reg(ts, 0x00, 0x00);
 		msleep(10);
-		(void)fts_identify(ts);
+		fts_tp_state_recovery(ts);
 		if (ts->irq_mode)
 			enable_irq(ts->spi->irq);
 		ts->suspended = false;
 	}
 	mutex_unlock(&ares_fts_global_lock);
 }
+
+void ares_fts_set_fps(u32 fps)
+{
+	struct fts_ares *ts;
+	u8 cmd;
+
+	if (fps >= 90)
+		cmd = FTS_FPS_CMD_120;
+	else
+		cmd = FTS_FPS_CMD_60;
+
+	mutex_lock(&ares_fts_global_lock);
+	ares_fts_pending_fps_cmd = cmd;
+	ts = ares_fts_global;
+	if (ts) {
+		WRITE_ONCE(ts->fps_cmd, cmd);
+		if (!ts->suspended)
+			schedule_work(&ts->fps_work);
+	}
+	mutex_unlock(&ares_fts_global_lock);
+}
+EXPORT_SYMBOL_GPL(ares_fts_set_fps);
 
 void ares_fts_panel_state(bool on)
 {
@@ -433,6 +509,7 @@ void ares_fts_panel_state(bool on)
 	if (!on) {
 		mutex_unlock(&ares_fts_global_lock);
 		cancel_work_sync(&ts->resume_work);
+		cancel_work_sync(&ts->fps_work);
 		mutex_lock(&ares_fts_global_lock);
 		if (ares_fts_global == ts && !ts->suspended) {
 			if (ts->irq_mode)
@@ -466,6 +543,8 @@ static int fts_probe(struct spi_device *spi)
 	mutex_init(&ts->bus_lock);
 	INIT_DELAYED_WORK(&ts->poll, fts_poll);
 	INIT_WORK(&ts->resume_work, fts_resume_work);
+	INIT_WORK(&ts->fps_work, fts_fps_work);
+	ts->fps_cmd = ares_fts_pending_fps_cmd;
 	spi_set_drvdata(spi, ts);
 	ts->irq_mode = of_property_read_bool(spi->dev.of_node, "focaltech,use-irq");
 
@@ -500,6 +579,8 @@ static int fts_probe(struct spi_device *spi)
 		return dev_err_probe(&spi->dev, ret, "FT3658U identification failed\n");
 	if (!fts_read_reg(ts, FTS_REG_FW_VER, &fw_ver))
 		dev_info(&spi->dev, "fw ver 0x%02x\n", fw_ver);
+	(void)fts_write_reg(ts, FTS_REG_FPS_SYNC, ts->fps_cmd);
+	(void)fts_write_reg(ts, FTS_REG_REPORT_RATE, FTS_REPORT_RATE_480);
 
 	input = devm_input_allocate_device(&spi->dev);
 	if (!input)
@@ -547,6 +628,7 @@ static void fts_remove(struct spi_device *spi)
 		ares_fts_global = NULL;
 	mutex_unlock(&ares_fts_global_lock);
 	cancel_work_sync(&ts->resume_work);
+	cancel_work_sync(&ts->fps_work);
 	if (ts->suspended && ts->irq_mode)
 		enable_irq(ts->spi->irq);
 	if (!ts->irq_mode)
