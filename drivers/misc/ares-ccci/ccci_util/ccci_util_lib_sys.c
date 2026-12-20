@@ -405,12 +405,13 @@ static struct attribute *ccci_default_attrs[] = {
 	NULL
 };
 
+ATTRIBUTE_GROUPS(ccci_default);
+
 static struct kobj_type ccci_ktype = {
 	.release = ccci_obj_release,
 	.sysfs_ops = &ccci_sysfs_ops,
 	.default_groups = ccci_default_groups
 };
-ATTRIBUTE_GROUPS(ccci_default);
 
 int ccci_sysfs_add_modem(int md_id, void *kobj, void *ktype,
 	get_status_func_t get_sta_func, boot_md_func_t boot_func)
