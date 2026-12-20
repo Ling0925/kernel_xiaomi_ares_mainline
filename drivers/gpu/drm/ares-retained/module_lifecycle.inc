@@ -45,7 +45,8 @@ static ssize_t dsi_diag_show(struct device *dev,
 		"irq=%d irq_frames=%llu te_detected=%d te_sync=%d te_irqs=%llu "
 		"txrx_orig=%#x txrx_now=%#x mipi_rate=%uMbps con0=%#x con1=%#x "
 		"timecon=%#x,%#x,%#x,%#x last_frame_us=%u max_frame_us=%u "
-		"panel_fps=%u fault=%d\n",
+		"panel_fps=%u rdma_uf=%llu(int=%#x,gmc=%#x,%#x,%#x,fifo=%#x) "
+		"ovl_err=%llu(int=%#x,gmc=%#x,%#x,%#x) dsc=%#x fault=%d\n",
 		r->irq, READ_ONCE(r->irq_frames), r->te_detected,
 		READ_ONCE(r->te_sync), READ_ONCE(r->te_irqs),
 		r->txrx_ctrl_orig, readl(r->dsi + 0x18),
@@ -53,7 +54,14 @@ static ssize_t dsi_diag_show(struct device *dev,
 		readl(r->dsi + 0x110), readl(r->dsi + 0x114),
 		readl(r->dsi + 0x118), readl(r->dsi + 0x11c),
 		READ_ONCE(r->last_frame_us), READ_ONCE(r->max_frame_us),
-		READ_ONCE(r->panel_fps), READ_ONCE(r->fault));
+		READ_ONCE(r->panel_fps),
+		READ_ONCE(r->rdma_underflows), READ_ONCE(r->last_rdma_int),
+		readl(r->rdma + 0x30), readl(r->rdma + 0x34),
+		readl(r->rdma + 0x3c), readl(r->rdma + 0x40),
+		READ_ONCE(r->ovl_errors), READ_ONCE(r->last_ovl_int),
+		readl(r->ovl[0] + 0xe8), readl(r->ovl[0] + 0xf0),
+		readl(r->ovl[0] + 0x1e4), readl(r->dsc + 0x00),
+		READ_ONCE(r->fault));
 }
 static DEVICE_ATTR_RO(dsi_diag);
 

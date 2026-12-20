@@ -64,8 +64,13 @@ struct fts_ares {
 	unsigned long slot_down;
 	struct regulator *vdd;
 	struct regulator *vcc_i2c;
+	struct work_struct resume_work;
 	bool irq_mode;
+	bool suspended;
 };
+
+static DEFINE_MUTEX(ares_fts_global_lock);
+static struct fts_ares *ares_fts_global;
 
 static void crckermit(const u8 *data, u32 len, u16 *crc_out)
 {
@@ -381,6 +386,70 @@ static int fts_identify(struct fts_ares *ts)
 	return ret ? ret : -ENODEV;
 }
 
+static void fts_release_all(struct fts_ares *ts)
+{
+	int i;
+
+	if (!ts->input || !ts->slot_down)
+		return;
+	for (i = 0; i < FTS_MAX_POINTS; i++) {
+		if (ts->slot_down & BIT(i)) {
+			input_mt_slot(ts->input, i);
+			input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, false);
+		}
+	}
+	ts->slot_down = 0;
+	input_mt_report_pointer_emulation(ts->input, true);
+	input_sync(ts->input);
+}
+
+static void fts_resume_work(struct work_struct *work)
+{
+	struct fts_ares *ts = container_of(work, struct fts_ares, resume_work);
+
+	mutex_lock(&ares_fts_global_lock);
+	if (ts->suspended) {
+		fts_reset(ts);
+		(void)fts_write_reg(ts, 0x00, 0x00);
+		msleep(10);
+		(void)fts_identify(ts);
+		if (ts->irq_mode)
+			enable_irq(ts->spi->irq);
+		ts->suspended = false;
+	}
+	mutex_unlock(&ares_fts_global_lock);
+}
+
+void ares_fts_panel_state(bool on)
+{
+	struct fts_ares *ts;
+
+	mutex_lock(&ares_fts_global_lock);
+	ts = ares_fts_global;
+	if (!ts) {
+		mutex_unlock(&ares_fts_global_lock);
+		return;
+	}
+	if (!on) {
+		mutex_unlock(&ares_fts_global_lock);
+		cancel_work_sync(&ts->resume_work);
+		mutex_lock(&ares_fts_global_lock);
+		if (ares_fts_global == ts && !ts->suspended) {
+			if (ts->irq_mode)
+				disable_irq(ts->spi->irq);
+			fts_release_all(ts);
+			(void)fts_write_reg(ts, 0xA5, 0x03);
+			ts->suspended = true;
+		}
+		mutex_unlock(&ares_fts_global_lock);
+	} else {
+		if (ts->suspended)
+			schedule_work(&ts->resume_work);
+		mutex_unlock(&ares_fts_global_lock);
+	}
+}
+EXPORT_SYMBOL_GPL(ares_fts_panel_state);
+
 static int fts_probe(struct spi_device *spi)
 {
 	struct fts_ares *ts;
@@ -396,6 +465,7 @@ static int fts_probe(struct spi_device *spi)
 	ts->spi = spi;
 	mutex_init(&ts->bus_lock);
 	INIT_DELAYED_WORK(&ts->poll, fts_poll);
+	INIT_WORK(&ts->resume_work, fts_resume_work);
 	spi_set_drvdata(spi, ts);
 	ts->irq_mode = of_property_read_bool(spi->dev.of_node, "focaltech,use-irq");
 
@@ -458,6 +528,10 @@ static int fts_probe(struct spi_device *spi)
 	} else {
 		schedule_delayed_work(&ts->poll, msecs_to_jiffies(50));
 	}
+	mutex_lock(&ares_fts_global_lock);
+	ares_fts_global = ts;
+	mutex_unlock(&ares_fts_global_lock);
+
 	dev_info(&spi->dev, "ares FTS SPI %s %ux%u @ %u Hz\n",
 		 ts->irq_mode ? "IRQ" : "polling", ts->x_max + 1, ts->y_max + 1,
 		 spi->max_speed_hz);
@@ -468,6 +542,13 @@ static void fts_remove(struct spi_device *spi)
 {
 	struct fts_ares *ts = spi_get_drvdata(spi);
 
+	mutex_lock(&ares_fts_global_lock);
+	if (ares_fts_global == ts)
+		ares_fts_global = NULL;
+	mutex_unlock(&ares_fts_global_lock);
+	cancel_work_sync(&ts->resume_work);
+	if (ts->suspended && ts->irq_mode)
+		enable_irq(ts->spi->irq);
 	if (!ts->irq_mode)
 		cancel_delayed_work_sync(&ts->poll);
 }

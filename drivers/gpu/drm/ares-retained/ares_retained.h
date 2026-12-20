@@ -8,6 +8,9 @@
 #include <linux/mutex.h>
 #include <linux/of_irq.h>
 
+/* Forward declaration from built-in focaltech-spi-ares.c */
+extern void ares_fts_panel_state(bool on);
+
 struct ares_retained {
 	void __iomem *dsi, *dsc, *mmsys, *mutex, *rdma, *ovl[2], *larb[2];
 	void __iomem *mipi_tx;
@@ -20,12 +23,16 @@ struct ares_retained {
 	bool direct;
 	bool panel_on, fresh_frame;
 	u64 panel_on_count, panel_off_count;
-	/* DSI0 IRQ, TE sync, and MIPI_TX0 dynamic rate state */
+	/* DSI0 IRQ, TE sync, MIPI_TX0 dynamic rate, and RDMA/OVL diagnostics */
 	int irq;
 	struct completion frame_done;
 	u32 irq_status;
 	u64 irq_frames;
 	u64 te_irqs;
+	u64 rdma_underflows;
+	u64 ovl_errors;
+	u32 last_rdma_int;
+	u32 last_ovl_int;
 	u32 txrx_ctrl_orig;
 	u32 timecon_orig[4];
 	bool te_detected;
@@ -341,6 +348,23 @@ static int ares_retained_frame(struct ares_retained *r)
 	if (use_te)
 		writel(txrx_base & ~BIT(9), r->dsi + 0x18);
 
+	/* Latch sticky RDMA0 underflow (BIT 4 / BIT 3) & OVL0 error flags */
+	{
+		u32 r_int = readl(r->rdma + 0x04);
+		u32 o_int = readl(r->ovl[0] + 0x08);
+
+		if (r_int & (BIT(3) | BIT(4))) {
+			r->rdma_underflows++;
+			r->last_rdma_int = r_int;
+			writel(0, r->rdma + 0x04);
+		}
+		if (o_int & (BIT(3) | GENMASK(13, 4))) {
+			r->ovl_errors++;
+			r->last_ovl_int = o_int;
+			writel(0, r->ovl[0] + 0x08);
+		}
+	}
+
 	if (!ret && (status & (BIT(12) | BIT(14))))
 		ret = -EIO;
 	if (ret) {
@@ -456,6 +480,29 @@ static void ares_dsi_dphy_timconfig_locked(struct ares_retained *r, u32 data_rat
 	       r->dsi + 0x11c);
 }
 
+static int ares_retained_apply_panel_fps_locked(struct ares_retained *r, u32 fps)
+{
+	static const u8 dcs_120_1[] = { 0x2f, 0x02 };
+	static const u8 dcs_60_1[]  = { 0x2f, 0x01 };
+	static const u8 dcs_page1[] = { 0xf0, 0x55, 0xaa, 0x52, 0x08, 0x01 };
+	static const u8 dcs_c3_820[] = { 0xc3, 0x94, 0x01, 0x8f, 0xd0, 0x20, 0x01, 0x00 };
+	static const u8 dcs_c3_488[] = { 0xc3, 0x8c, 0x01, 0x98, 0xd0, 0x20, 0x01, 0x00 };
+	const u8 *c3 = (r->mipi_rate_mbps >= 700) ? dcs_c3_820 : dcs_c3_488;
+	int ret;
+
+	if (fps != 60 && fps != 120)
+		return -EINVAL;
+
+	ret = ares_retained_dcs_write_locked(r, fps == 120 ? dcs_120_1 : dcs_60_1, 2);
+	if (!ret)
+		ret = ares_retained_dcs_write_locked(r, dcs_page1, sizeof(dcs_page1));
+	if (!ret)
+		ret = ares_retained_dcs_write_locked(r, c3, 8);
+	if (!ret)
+		r->panel_fps = fps;
+	return ret;
+}
+
 static int ares_retained_set_mipi_rate(struct ares_retained *r, u32 rate_mbps)
 {
 	u32 txdiv, txdiv0, pcw, con1;
@@ -503,6 +550,8 @@ static int ares_retained_set_mipi_rate(struct ares_retained *r, u32 rate_mbps)
 
 	r->mipi_rate_mbps = ares_mipi_tx_read_rate_mbps(r);
 	r->max_frame_us = 0;
+	/* Keep panel 0xC3 receiver calibration matched to active MIPI speed */
+	(void)ares_retained_apply_panel_fps_locked(r, r->panel_fps);
 	pr_info("ares-lk-drm: MIPI_TX0 rate switched to req=%uMbps actual=%uMbps (con0=%#x con1=%#x)\n",
 		rate_mbps, r->mipi_rate_mbps,
 		readl(r->mipi_tx + 0x2c), readl(r->mipi_tx + 0x30));
@@ -513,11 +562,6 @@ out:
 
 static int ares_retained_set_panel_fps(struct ares_retained *r, u32 fps)
 {
-	static const u8 dcs_120_1[] = { 0x2f, 0x02 };
-	static const u8 dcs_page1[] = { 0xf0, 0x55, 0xaa, 0x52, 0x08, 0x01 };
-	static const u8 dcs_120_2[] = { 0xc3, 0x94, 0x01, 0x8f, 0xd0, 0x20, 0x01, 0x00 };
-	static const u8 dcs_60_1[]  = { 0x2f, 0x01 };
-	static const u8 dcs_60_2[]  = { 0xc3, 0x8c, 0x01, 0x98, 0xd0, 0x20, 0x01, 0x00 };
 	int ret;
 
 	if (fps != 60 && fps != 120)
@@ -525,28 +569,18 @@ static int ares_retained_set_panel_fps(struct ares_retained *r, u32 fps)
 
 	mutex_lock(&r->dsi_lock);
 	if (!r->panel_on || r->fault) {
-		ret = -EBUSY;
+		r->panel_fps = fps;
+		ret = 0;
+		goto out;
+	}
+	if (r->panel_fps == fps) {
+		ret = 0;
 		goto out;
 	}
 	ret = ares_retained_quiesce(r);
 	if (ret)
 		goto out;
-
-	if (fps == 120) {
-		ret = ares_retained_dcs_write_locked(r, dcs_120_1, sizeof(dcs_120_1));
-		if (!ret)
-			ret = ares_retained_dcs_write_locked(r, dcs_page1, sizeof(dcs_page1));
-		if (!ret)
-			ret = ares_retained_dcs_write_locked(r, dcs_120_2, sizeof(dcs_120_2));
-	} else {
-		ret = ares_retained_dcs_write_locked(r, dcs_60_1, sizeof(dcs_60_1));
-		if (!ret)
-			ret = ares_retained_dcs_write_locked(r, dcs_page1, sizeof(dcs_page1));
-		if (!ret)
-			ret = ares_retained_dcs_write_locked(r, dcs_60_2, sizeof(dcs_60_2));
-	}
-	if (!ret)
-		r->panel_fps = fps;
+	ret = ares_retained_apply_panel_fps_locked(r, fps);
 out:
 	mutex_unlock(&r->dsi_lock);
 	return ret;
@@ -618,9 +652,11 @@ static int ares_retained_panel(struct ares_retained *r, bool on)
 		usleep_range(20000, 22000);
 		r->panel_on = true;
 		r->panel_on_count++;
+		(void)ares_retained_apply_panel_fps_locked(r, r->panel_fps);
 		if (r->brightness > 0)
 			ares_retained_send_brightness_locked(r, r->brightness);
 	} else {
+		ares_fts_panel_state(false);
 		ret = ares_retained_dcs_cmd0_locked(r, 0x28); /* DISPOFF */
 		if (ret) {
 			r->fault = ret;
@@ -643,6 +679,8 @@ static int ares_retained_panel(struct ares_retained *r, bool on)
 	}
 out:
 	mutex_unlock(&r->dsi_lock);
+	if (!ret && on)
+		ares_fts_panel_state(true);
 	return ret;
 }
 

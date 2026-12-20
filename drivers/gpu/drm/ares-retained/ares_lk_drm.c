@@ -713,12 +713,38 @@ static void ares_crtc_panel(struct drm_crtc *crtc, struct drm_atomic_state *stat
 
 static void ares_crtc_enable(struct drm_crtc *crtc, struct drm_atomic_state *state)
 {
-	ares_crtc_panel(crtc, state, true);
+	struct ares_lk_device *sdev = container_of(crtc->dev, struct ares_lk_device, sysfb.dev);
+	struct drm_crtc_state *old_crtc_state = drm_atomic_get_old_crtc_state(state, crtc);
+	struct drm_crtc_state *new_crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
+	int fps = drm_mode_vrefresh(&new_crtc_state->mode);
+
+	if (!old_crtc_state || !old_crtc_state->active)
+		ares_crtc_panel(crtc, state, true);
+	if (fps == 60 || fps == 120)
+		(void)ares_retained_set_panel_fps(sdev->retained, (u32)fps);
 }
 
 static void ares_crtc_disable(struct drm_crtc *crtc, struct drm_atomic_state *state)
 {
+	struct drm_crtc_state *new_crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
+
+	/* Seamless 60Hz <-> 120Hz mode switch keeps display powered on */
+	if (new_crtc_state && new_crtc_state->active)
+		return;
 	ares_crtc_panel(crtc, state, false);
+}
+
+static enum drm_mode_status ares_crtc_mode_valid(struct drm_crtc *crtc,
+						 const struct drm_display_mode *mode)
+{
+	int fps;
+
+	if (mode->hdisplay != 1080 || mode->vdisplay != 2400)
+		return MODE_BAD;
+	fps = drm_mode_vrefresh(mode);
+	if (fps != 60 && fps != 120)
+		return MODE_BAD;
+	return MODE_OK;
 }
 
 static int ares_crtc_check(struct drm_crtc *crtc, struct drm_atomic_state *state)
@@ -732,7 +758,7 @@ static int ares_crtc_check(struct drm_crtc *crtc, struct drm_atomic_state *state
 }
 
 static const struct drm_crtc_helper_funcs ares_lk_crtc_helper_funcs = {
-	.mode_valid = drm_sysfb_crtc_helper_mode_valid,
+	.mode_valid = ares_crtc_mode_valid,
 	.atomic_check = ares_crtc_check,
 	.atomic_enable = ares_crtc_enable,
 	.atomic_disable = ares_crtc_disable,
@@ -747,8 +773,59 @@ static const struct drm_encoder_funcs ares_lk_encoder_funcs = {
 	.destroy = drm_encoder_cleanup,
 };
 
+static int ares_connector_get_modes(struct drm_connector *connector)
+{
+	static const struct drm_display_mode mode_60 = {
+		.clock = 163530,
+		.hdisplay = 1080,
+		.hsync_start = 1080 + 40,
+		.hsync_end = 1080 + 40 + 10,
+		.htotal = 1080 + 40 + 10 + 20,
+		.vdisplay = 2400,
+		.vsync_start = 2400 + 20,
+		.vsync_end = 2400 + 20 + 2,
+		.vtotal = 2400 + 20 + 2 + 8,
+		.width_mm = 70,
+		.height_mm = 152,
+		.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
+	};
+	static const struct drm_display_mode mode_120 = {
+		.clock = 327060,
+		.hdisplay = 1080,
+		.hsync_start = 1080 + 40,
+		.hsync_end = 1080 + 40 + 10,
+		.htotal = 1080 + 40 + 10 + 20,
+		.vdisplay = 2400,
+		.vsync_start = 2400 + 20,
+		.vsync_end = 2400 + 20 + 2,
+		.vtotal = 2400 + 20 + 2 + 8,
+		.width_mm = 70,
+		.height_mm = 152,
+		.type = DRM_MODE_TYPE_DRIVER,
+	};
+	struct drm_display_mode *m;
+	int count = 0;
+
+	connector->display_info.width_mm = 70;
+	connector->display_info.height_mm = 152;
+
+	m = drm_mode_duplicate(connector->dev, &mode_60);
+	if (m) {
+		drm_mode_set_name(m);
+		drm_mode_probed_add(connector, m);
+		count++;
+	}
+	m = drm_mode_duplicate(connector->dev, &mode_120);
+	if (m) {
+		drm_mode_set_name(m);
+		drm_mode_probed_add(connector, m);
+		count++;
+	}
+	return count;
+}
+
 static const struct drm_connector_helper_funcs ares_lk_connector_helper_funcs = {
-	DRM_SYSFB_CONNECTOR_HELPER_FUNCS,
+	.get_modes = ares_connector_get_modes,
 };
 
 static const struct drm_connector_funcs ares_lk_connector_funcs = {
@@ -900,6 +977,11 @@ static struct ares_lk_device *ares_lk_device_create(struct drm_driver *drv,
 	if (IS_ERR(sdev->retained))
 		return ERR_CAST(sdev->retained);
 	ares_retained_activate(&pdev->dev, sdev->retained);
+	/* Switch DSI link to official 820 Mbps + matching 0xC3 at boot for <8ms scanout */
+	(void)ares_retained_set_mipi_rate(sdev->retained, 820);
+	/* Clear boot-time sticky RDMA/OVL status bits so runtime underflows are exact */
+	writel(0, sdev->retained->rdma + 0x04);
+	writel(0, sdev->retained->ovl[0] + 0x08);
 
 	/*
 	 * Modesetting
