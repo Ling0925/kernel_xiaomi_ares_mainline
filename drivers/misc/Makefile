@@ -76,3 +76,4 @@ obj-y				+= keba/
 obj-y				+= amd-sbi/
 obj-$(CONFIG_MISC_RP1)		+= rp1/
 obj-y				+= ares-ccci/
+obj-$(CONFIG_ARES_RPMB)		+= ares_rpmb.o

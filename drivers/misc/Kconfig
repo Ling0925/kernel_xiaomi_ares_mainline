@@ -644,6 +644,14 @@ config MCHP_LAN966X_PCI
 	    - lan966x-miim (MDIO_MSCC_MIIM)
 	    - lan966x-switch (LAN966X_SWITCH)
 
+config ARES_RPMB
+	tristate "Xiaomi Ares MiTEE RPMB ABI over native UFS WLUN"
+	depends on SCSI
+	help
+	  Exposes /dev/rpmb0 and MiTEE sysfs nodes over native UFS RPMB WLUN
+	  with authenticated writes enabled and key programming permanently
+	  blocked.
+
 source "drivers/misc/c2port/Kconfig"
 source "drivers/misc/eeprom/Kconfig"
 source "drivers/misc/cb710/Kconfig"

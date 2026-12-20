@@ -84,7 +84,7 @@ static int panfrost_devfreq_get_dev_status(struct device *dev,
 
 static struct devfreq_dev_profile panfrost_devfreq_profile = {
 	.timer = DEVFREQ_TIMER_DELAYED,
-	.polling_ms = 50, /* ~3 frames */
+	.polling_ms = 20, /* ~1.2 frames at 60 Hz for responsive UI ramp */
 	.target = panfrost_devfreq_target,
 	.get_dev_status = panfrost_devfreq_get_dev_status,
 };
@@ -198,9 +198,9 @@ int panfrost_devfreq_init(struct panfrost_device *pfdev)
 
 	/*
 	 * Setup default thresholds for the simple_ondemand governor.
-	 * The values are chosen based on experiments.
+	 * Tuned lower for responsive Android 60 Hz UI scrolling on Mali-G77.
 	 */
-	pfdevfreq->gov_data.upthreshold = 45;
+	pfdevfreq->gov_data.upthreshold = 20;
 	pfdevfreq->gov_data.downdifferential = 5;
 
 	devfreq = devm_devfreq_add_device(dev, &panfrost_devfreq_profile,
