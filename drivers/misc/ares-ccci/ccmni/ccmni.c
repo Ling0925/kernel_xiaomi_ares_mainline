@@ -31,6 +31,7 @@
  *
  ****************************************************************************/
 #include <linux/netdevice.h>
+#include <net/gro.h>
 #include <linux/etherdevice.h>
 #include <linux/if_arp.h>
 #include <linux/ip.h>
@@ -255,24 +256,24 @@ void ccmni_clr_flush_timer(void)
 	for (i = 0; i < ctlb->ccci_ops->ccmni_num; i++)
 		if (ctlb->ccmni_inst[i] && ctlb->ccmni_inst[i]->dev)
 			if (ctlb->ccmni_inst[i]->dev->flags & IFF_UP)
-				getnstimeofday(&ctlb->ccmni_inst[i]->flush_time);
+				ktime_get_real_ts64(&ctlb->ccmni_inst[i]->flush_time);
 
 }
 EXPORT_SYMBOL(ccmni_clr_flush_timer);
 
 static void ccmni_gro_flush(struct ccmni_instance *ccmni)
 {
-	struct timespec curr_time, diff;
+	struct timespec64 curr_time, diff;
 
 	if (!gro_flush_timer)
 		return;
 
-	getnstimeofday(&curr_time);
-	diff = timespec_sub(curr_time, ccmni->flush_time);
+	ktime_get_real_ts64(&curr_time);
+	diff = timespec64_sub(curr_time, ccmni->flush_time);
 	if ((diff.tv_sec > 0) || (diff.tv_nsec > gro_flush_timer)) {
 		napi_gro_flush(ccmni->napi, false);
 		timeout_flush_num++;
-		getnstimeofday(&ccmni->flush_time);
+		ktime_get_real_ts64(&ccmni->flush_time);
 	}
 }
 #endif
@@ -436,7 +437,7 @@ static int ccmni_open(struct net_device *dev)
 	}
 
 	if (gro_flush_timer)
-		getnstimeofday(&ccmni->flush_time);
+		ktime_get_real_ts64(&ccmni->flush_time);
 
 	netif_carrier_on(dev);
 
@@ -1573,7 +1574,10 @@ int ccmni_rx_list_push(int md_id, int ccmni_idx, struct list_head *head,
 			spin_unlock_bh(ccmni->spinlock);
 			preempt_enable();
 		} else {
-			netif_rx_list_ni(head);
+			list_for_each_entry_safe(skb, next, head, list) {
+				list_del(&skb->list);
+				netif_rx(skb);
+			}
 		}
 #else
 		while (!list_empty(head)) {
@@ -1741,7 +1745,7 @@ static void ccmni_queue_state_callback(int md_id, int ccmni_idx,
 	switch (state) {
 #ifdef ENABLE_WQ_GRO
 	case RX_FLUSH:
-		if (!list_empty(&ccmni->napi->gro_list)) {
+		if (ccmni->napi->gro.bitmask) {
 			preempt_disable();
 			spin_lock_bh(ccmni->spinlock);
 			ccmni->rx_gro_cnt++;
