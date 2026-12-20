@@ -230,9 +230,34 @@ static int ares_retained_set_brightness(struct ares_retained *r, u32 level)
 	return ret;
 }
 
-static int ares_retained_panel(struct ares_retained *r, bool on)
+static int ares_retained_dcs_cmd0_locked(struct ares_retained *r, u8 cmd)
 {
 	u32 status;
+	int ret;
+
+	if (!r->dsi_active) {
+		writel(readl(r->dsi + 0x10) | BIT(1), r->dsi + 0x10);
+		r->dsi_active = true;
+	}
+	status = readl(r->dsi + 0x0c);
+	writel(status & ~(BIT(1) | BIT(4) | BIT(12) | BIT(14)), r->dsi + 0x0c);
+	writel(((u32)cmd << 16) | 0x0500U, r->dsi + 0x200);
+	writel(1, r->dsi + 0x60);
+	wmb();
+	writel(0, r->dsi + 0x00);
+	writel(1, r->dsi + 0x00);
+	ret = readl_poll_timeout(r->dsi + 0x0c, status,
+				 (status & BIT(1)) && !(status & BIT(31)),
+				 100, 100000);
+	if (!ret && (status & (BIT(12) | BIT(14))))
+		ret = -EIO;
+	if (!ret)
+		ret = ares_retained_quiesce(r);
+	return ret;
+}
+
+static int ares_retained_panel(struct ares_retained *r, bool on)
+{
 	int ret;
 
 	mutex_lock(&r->dsi_lock);
@@ -245,34 +270,41 @@ static int ares_retained_panel(struct ares_retained *r, bool on)
 		ret = -EINVAL;
 		goto out;
 	}
-	if (!r->dsi_active) {
-		writel(readl(r->dsi + 0x10) | BIT(1), r->dsi + 0x10);
-		r->dsi_active = true;
-	}
-	status = readl(r->dsi + 0x0c);
-	writel(status & ~(BIT(1) | BIT(4) | BIT(12) | BIT(14)), r->dsi + 0x0c);
-	writel(on ? 0x00290500 : 0x00280500, r->dsi + 0x200);
-	writel(1, r->dsi + 0x60);
-	wmb();
-	writel(0, r->dsi + 0x00);
-	writel(1, r->dsi + 0x00);
-	ret = readl_poll_timeout(r->dsi + 0x0c, status,
-				(status & BIT(1)) && !(status & BIT(31)), 100, 100000);
-	if (!ret && (status & (BIT(12) | BIT(14))))
-		ret = -EIO;
-	if (!ret)
-		ret = ares_retained_quiesce(r);
-	if (ret) {
-		r->fault = ret;
-		goto out;
-	}
-	usleep_range(10000, 11000);
-	r->panel_on = on;
 	if (on) {
+		ret = ares_retained_dcs_cmd0_locked(r, 0x11); /* SLPOUT */
+		if (ret) {
+			r->fault = ret;
+			goto out;
+		}
+		msleep(120);
+		ret = ares_retained_dcs_cmd0_locked(r, 0x29); /* DISPON */
+		if (ret) {
+			r->fault = ret;
+			goto out;
+		}
+		usleep_range(20000, 22000);
+		r->panel_on = true;
 		r->panel_on_count++;
 		if (r->brightness > 0)
 			ares_retained_send_brightness_locked(r, r->brightness);
 	} else {
+		ret = ares_retained_dcs_cmd0_locked(r, 0x28); /* DISPOFF */
+		if (ret) {
+			r->fault = ret;
+			goto out;
+		}
+		usleep_range(20000, 22000);
+		ret = ares_retained_dcs_cmd0_locked(r, 0x10); /* SLPIN */
+		if (ret) {
+			r->fault = ret;
+			goto out;
+		}
+		msleep(100);
+		if (r->dsi_active) {
+			writel(readl(r->dsi + 0x10) & ~BIT(1), r->dsi + 0x10);
+			r->dsi_active = false;
+		}
+		r->panel_on = false;
 		r->panel_off_count++;
 		r->fresh_frame = false;
 	}

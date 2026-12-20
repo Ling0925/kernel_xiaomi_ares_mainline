@@ -13,6 +13,7 @@
 #include <linux/iopoll.h>
 #include <linux/io.h>
 #include <linux/input.h>
+#include <linux/interrupt.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -25,6 +26,7 @@
 #include <linux/mutex.h>
 #include <linux/of_platform.h>
 #include <linux/spmi.h>
+#include <linux/workqueue.h>
 #include "ares-radio-pmic-state.h"
 
 #include <linux/mfd/mt6359/registers.h>
@@ -75,12 +77,23 @@
 #define ARES_VCN33_2_OP_EN		0x1c0e
 #define ARES_VCN33_2_OP_CFG		0x1c14
 #define ARES_VPU_VOSEL			0x14ac
+#define ARES_MT6359_TOP_INT_STATUS0	0x019e
+#define ARES_MT6359_PSC_INT_CON0_SET	0x0912
+#define ARES_MT6359_PSC_INT_CON0_CLR	0x0914
+#define ARES_MT6359_PSC_INT_MASK_CLR	0x091a
+#define ARES_MT6359_PSC_INT_STATUS0	0x091c
+#define ARES_MT6359_PWRKEY_INT_BITS	(BIT(0) | BIT(2))
 
 struct ares_vusb {
 	struct device *dev;
 	void __iomem *base;
 	struct mutex lock;
 	struct regulator_dev *rdev;
+	struct input_dev *pwrkey_input;
+	struct delayed_work pwrkey_poll_work;
+	int pwrkey_irq;
+	unsigned int pwrkey_spurious;
+	bool pwrkey_polling;
 	bool validated;
 	bool failed;
 	bool vs2_saved_valid;
@@ -159,6 +172,8 @@ static bool ares_vusb_read_allowed(u32 addr)
 	case 0x05b8: /* RTC_SPAR0, 32K crystal state */
 	case MT6359P_HWCID:
 	case MT6359_TOPSTATUS:
+	case ARES_MT6359_TOP_INT_STATUS0:
+	case ARES_MT6359_PSC_INT_STATUS0:
 	case ARES_MT6359P_DEW_READ_TEST_ADDR:
 	case MT6359P_RG_LDO_VUSB_EN_0_ADDR:
 	case MT6359P_DA_VUSB_B_EN_ADDR:
@@ -314,6 +329,10 @@ static int ares_pmif_write_locked(struct ares_vusb *vusb, u32 addr, u16 value)
 static int ares_vusb_write_locked(struct ares_vusb *vusb, u32 addr, u16 value)
 {
 	if (addr != MT6359P_RG_LDO_VUSB_EN_0_ADDR &&
+	    addr != ARES_MT6359_PSC_INT_CON0_SET &&
+	    addr != ARES_MT6359_PSC_INT_CON0_CLR &&
+	    addr != ARES_MT6359_PSC_INT_MASK_CLR &&
+	    addr != ARES_MT6359_PSC_INT_STATUS0 &&
 	    addr != MT6359P_RG_LDO_VSRAM_OTHERS_EN_ADDR &&
 	    addr != MT6359P_RG_LDO_VSRAM_OTHERS_VOSEL_ADDR &&
 	    addr != MT6359P_RG_LDO_VSRAM_PROC1_EN_ADDR &&
@@ -1174,9 +1193,8 @@ static int ares_vusb_validate_locked(struct platform_device *pdev,
 }
 
 #if IS_REACHABLE(CONFIG_INPUT)
-static void ares_power_key_poll(struct input_dev *input)
+static void ares_power_key_report(struct ares_vusb *vusb, struct input_dev *input)
 {
-	struct ares_vusb *vusb = input_get_drvdata(input);
 	u16 status;
 	int ret;
 
@@ -1193,10 +1211,70 @@ static void ares_power_key_poll(struct input_dev *input)
 	input_sync(input);
 }
 
+static void ares_power_key_poll(struct input_dev *input)
+{
+	struct ares_vusb *vusb = input_get_drvdata(input);
+
+	ares_power_key_report(vusb, input);
+}
+
+static void ares_power_key_poll_work_fn(struct work_struct *work)
+{
+	struct ares_vusb *vusb = container_of(to_delayed_work(work),
+					      struct ares_vusb,
+					      pwrkey_poll_work);
+
+	if (!vusb->pwrkey_polling || !vusb->pwrkey_input)
+		return;
+	ares_power_key_report(vusb, vusb->pwrkey_input);
+	schedule_delayed_work(&vusb->pwrkey_poll_work, msecs_to_jiffies(100));
+}
+
+static irqreturn_t ares_power_key_irq_fn(int irq, void *data)
+{
+	struct ares_vusb *vusb = data;
+	u16 psc_sta = 0;
+	int ret;
+
+	mutex_lock(&vusb->lock);
+	if (!vusb->validated || vusb->failed) {
+		mutex_unlock(&vusb->lock);
+		return IRQ_NONE;
+	}
+	ret = ares_vusb_read_locked(vusb, ARES_MT6359_PSC_INT_STATUS0, &psc_sta);
+	if (!ret && (psc_sta & ARES_MT6359_PWRKEY_INT_BITS)) {
+		ares_vusb_write_locked(vusb, ARES_MT6359_PSC_INT_STATUS0,
+				       psc_sta & ARES_MT6359_PWRKEY_INT_BITS);
+		vusb->pwrkey_spurious = 0;
+	} else {
+		vusb->pwrkey_spurious++;
+	}
+	mutex_unlock(&vusb->lock);
+
+	if (!ret && (psc_sta & ARES_MT6359_PWRKEY_INT_BITS)) {
+		ares_power_key_report(vusb, vusb->pwrkey_input);
+		return IRQ_HANDLED;
+	}
+
+	/* Guard against level-IRQ storm from unrelated unmasked MT6359 sub-IRQs. */
+	if (vusb->pwrkey_spurious >= 16) {
+		disable_irq_nosync(irq);
+		dev_warn(vusb->dev,
+			 "power key: PMIC IRQ %d fired unhandled (psc=0x%04x), falling back to 100 ms polling\n",
+			 irq, psc_sta);
+		vusb->pwrkey_polling = true;
+		schedule_delayed_work(&vusb->pwrkey_poll_work,
+				      msecs_to_jiffies(100));
+		return IRQ_HANDLED;
+	}
+	return IRQ_NONE;
+}
+
 static int ares_power_key_register(struct ares_vusb *vusb)
 {
+	struct platform_device *pdev = to_platform_device(vusb->dev);
 	struct input_dev *input;
-	int ret;
+	int irq, ret;
 
 	input = devm_input_allocate_device(vusb->dev);
 	if (!input)
@@ -1206,15 +1284,56 @@ static int ares_power_key_register(struct ares_vusb *vusb)
 	input->id.bustype = BUS_HOST;
 	input_set_drvdata(input, vusb);
 	input_set_capability(input, EV_KEY, KEY_POWER);
+	vusb->pwrkey_input = input;
+	INIT_DELAYED_WORK(&vusb->pwrkey_poll_work, ares_power_key_poll_work_fn);
+
+	irq = platform_get_irq_optional(pdev, 0);
+	if (irq > 0) {
+		mutex_lock(&vusb->lock);
+		/* Clear pending and unmask PWRKEY press (bit 0) + release (bit 2). */
+		ares_vusb_write_locked(vusb, ARES_MT6359_PSC_INT_STATUS0,
+				       ARES_MT6359_PWRKEY_INT_BITS);
+		ares_vusb_write_locked(vusb, ARES_MT6359_PSC_INT_MASK_CLR,
+				       ARES_MT6359_PWRKEY_INT_BITS);
+		ares_vusb_write_locked(vusb, ARES_MT6359_PSC_INT_CON0_SET,
+				       ARES_MT6359_PWRKEY_INT_BITS);
+		mutex_unlock(&vusb->lock);
+
+		ret = input_register_device(input);
+		if (ret)
+			return ret;
+
+		ret = devm_request_threaded_irq(vusb->dev, irq, NULL,
+						ares_power_key_irq_fn,
+						IRQF_TRIGGER_HIGH | IRQF_ONESHOT,
+						"mt6359-pwrkey", vusb);
+		if (!ret) {
+			vusb->pwrkey_irq = irq;
+			device_init_wakeup(vusb->dev, true);
+			enable_irq_wake(irq);
+			dev_info(vusb->dev,
+				 "power key: MT6359P PMIC IRQ %d (wakeup capable, 0 Hz idle)\n",
+				 irq);
+			return 0;
+		}
+		dev_warn(vusb->dev,
+			 "power key: IRQ %d request failed (%d), falling back to 100 ms polling\n",
+			 irq, ret);
+		vusb->pwrkey_polling = true;
+		schedule_delayed_work(&vusb->pwrkey_poll_work,
+				      msecs_to_jiffies(100));
+		return 0;
+	}
+
 	ret = input_setup_polling(input, ares_power_key_poll);
 	if (ret)
 		return ret;
-	input_set_poll_interval(input, 20);
-	input_set_min_poll_interval(input, 20);
-	input_set_max_poll_interval(input, 20);
+	input_set_poll_interval(input, 100);
+	input_set_min_poll_interval(input, 50);
+	input_set_max_poll_interval(input, 200);
 	ret = input_register_device(input);
 	if (!ret)
-		dev_info(vusb->dev, "power key: 20 ms PMIF input polling (screen wake only)\n");
+		dev_info(vusb->dev, "power key: 100 ms PMIF input polling\n");
 	return ret;
 }
 #else

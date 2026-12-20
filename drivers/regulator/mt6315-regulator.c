@@ -282,6 +282,7 @@ static int mt6315_regulator_probe(struct spmi_device *pdev)
 		if (!gpu_info)
 			return -ENOMEM;
 		gpu_info->desc.supply_name = "vsram";
+		gpu_info->desc.ramp_delay = 5000;
 		gpu_info->desc.enable_time = 240;
 		config.driver_data = init_data;
 		rdev = devm_regulator_register(dev, &gpu_info->desc, &config);
