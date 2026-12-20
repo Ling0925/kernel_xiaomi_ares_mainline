@@ -137,11 +137,79 @@ static ssize_t panel_fps_store(struct device *dev,
 }
 static DEVICE_ATTR_RW(panel_fps);
 
+static ssize_t disp_dump_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	struct ares_lk_device *sdev = dev_get_drvdata(dev);
+	struct ares_retained *r = sdev->retained;
+	u32 cfg0 = r->topckgen ? readl(r->topckgen + 0x10) : 0;
+	u32 cfg1 = r->topckgen ? readl(r->topckgen + 0x20) : 0;
+	u32 m0 = r->mipi_tx ? readl(r->mipi_tx + 0x00) : 0;
+	u32 m28 = r->mipi_tx ? readl(r->mipi_tx + 0x28) : 0;
+	u32 m2c = r->mipi_tx ? readl(r->mipi_tx + 0x2c) : 0;
+	u32 m30 = r->mipi_tx ? readl(r->mipi_tx + 0x30) : 0;
+	u32 m34 = r->mipi_tx ? readl(r->mipi_tx + 0x34) : 0;
+	u32 m38 = r->mipi_tx ? readl(r->mipi_tx + 0x38) : 0;
+	u32 m3c = r->mipi_tx ? readl(r->mipi_tx + 0x3c) : 0;
+
+	return sysfs_emit(buf,
+		"topckgen: cfg0=%#x cfg1=%#x(disp_sel=%u)\n"
+		"dsc: con=%#x inten=%#x intsta=%#x err=%llu(last=%#x) mode=%#x cfg=%#x dbg=%#x obuf=%#x shadow=%#x\n"
+		"dsc_pps: 0=%#x 1=%#x 2=%#x 3=%#x 4=%#x 5=%#x 6=%#x 7=%#x\n"
+		"dsi: con=%#x mode=%#x txrx=%#x ps=%#x size=%#x ckl_wc=%#x mem_conti=%#x tcon0=%#x lccon=%#x ld0=%#x\n"
+		"mipi_tx: 00=%#x 28=%#x 2c=%#x 30=%#x 34=%#x 38=%#x 3c=%#x\n"
+		"rdma: inten=%#x intsta=%#x con=%#x gmc0=%#x gmc1=%#x fifo=%#x dvfs=%#x sram=%#x sh=%#x\n"
+		"ovl0: inten=%#x intsta=%#x en=%#x dp=%#x src=%#x l1_con=%#x l1_pitch=%#x sh=%#x\n"
+		"ovl1: en=%#x src=%#x\n",
+		cfg0, cfg1, cfg1 & 0xfU,
+		readl(r->dsc + 0x00), readl(r->dsc + 0x04), readl(r->dsc + 0x08),
+		READ_ONCE(r->dsc_errors), READ_ONCE(r->last_dsc_int),
+		readl(r->dsc + 0x30), readl(r->dsc + 0x34),
+		readl(r->dsc + 0x60), readl(r->dsc + 0x70), readl(r->dsc + 0x200),
+		readl(r->dsc + 0x80), readl(r->dsc + 0x84),
+		readl(r->dsc + 0x88), readl(r->dsc + 0x8c),
+		readl(r->dsc + 0x90), readl(r->dsc + 0x94),
+		readl(r->dsc + 0x98), readl(r->dsc + 0x9c),
+		readl(r->dsi + 0x10), readl(r->dsi + 0x14), readl(r->dsi + 0x18),
+		readl(r->dsi + 0x1c), readl(r->dsi + 0x38), readl(r->dsi + 0x64),
+		readl(r->dsi + 0x90), readl(r->dsi + 0xa0),
+		readl(r->dsi + 0x104), readl(r->dsi + 0x108),
+		m0, m28, m2c, m30, m34, m38, m3c,
+		readl(r->rdma + 0x00), readl(r->rdma + 0x04), readl(r->rdma + 0x10),
+		readl(r->rdma + 0x30), readl(r->rdma + 0x34), readl(r->rdma + 0x40),
+		readl(r->rdma + 0xac), readl(r->rdma + 0xb0), readl(r->rdma + 0xb8),
+		readl(r->ovl[0] + 0x04), readl(r->ovl[0] + 0x08),
+		readl(r->ovl[0] + 0x0c), readl(r->ovl[0] + 0x24),
+		readl(r->ovl[0] + 0x2c), readl(r->ovl[0] + 0x50),
+		readl(r->ovl[0] + 0x64), readl(r->ovl[0] + 0x200),
+		readl(r->ovl[1] + 0x0c), readl(r->ovl[1] + 0x2c));
+}
+static DEVICE_ATTR_RO(disp_dump);
+
+static ssize_t disp_tune_store(struct device *dev,
+			       struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct ares_lk_device *sdev = dev_get_drvdata(dev);
+	char cmd[32];
+	size_t len = min(count, sizeof(cmd) - 1);
+	int ret;
+
+	memcpy(cmd, buf, len);
+	cmd[len] = '\0';
+	strim(cmd);
+	ret = ares_retained_tune(sdev->retained, cmd);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_WO(disp_tune);
+
 static struct attribute *ares_lk_attrs[] = {
 	&dev_attr_retained_status.attr,
 	&dev_attr_direct_status.attr,
 	&dev_attr_panel_status.attr,
 	&dev_attr_dsi_diag.attr,
+	&dev_attr_disp_dump.attr,
+	&dev_attr_disp_tune.attr,
 	&dev_attr_te_sync.attr,
 	&dev_attr_mipi_rate.attr,
 	&dev_attr_panel_fps.attr,

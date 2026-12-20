@@ -14,7 +14,7 @@ extern void ares_fts_set_fps(u32 fps);
 
 struct ares_retained {
 	void __iomem *dsi, *dsc, *mmsys, *mutex, *rdma, *ovl[2], *larb[2];
-	void __iomem *mipi_tx;
+	void __iomem *mipi_tx, *topckgen;
 	bool dsi_active;
 	int fault;
 	u64 frames;
@@ -24,7 +24,7 @@ struct ares_retained {
 	bool direct;
 	bool panel_on, fresh_frame;
 	u64 panel_on_count, panel_off_count;
-	/* DSI0 IRQ, TE sync, MIPI_TX0 dynamic rate, and RDMA/OVL diagnostics */
+	/* DSI0 IRQ, TE sync, MIPI_TX0 dynamic rate, and RDMA/OVL/DSC diagnostics */
 	int irq;
 	struct completion frame_done;
 	u32 irq_status;
@@ -32,12 +32,16 @@ struct ares_retained {
 	u64 te_irqs;
 	u64 rdma_underflows;
 	u64 ovl_errors;
+	u64 dsc_errors;
 	u32 last_rdma_int;
 	u32 last_ovl_int;
+	u32 last_dsc_int;
 	u32 txrx_ctrl_orig;
 	u32 timecon_orig[4];
 	bool te_detected;
 	bool te_sync;
+	bool dsc_force_commit;
+	bool cklp_off;
 	u32 mipi_rate_mbps;
 	u32 panel_fps;
 	u32 last_frame_us;
@@ -198,6 +202,7 @@ static void ares_retained_activate(struct device *dev, struct ares_retained *r)
 	r->timecon_orig[3] = readl(r->dsi + 0x11c);
 
 	r->mipi_tx = devm_ioremap(dev, 0x11e50000, 0x1000);
+	r->topckgen = devm_ioremap(dev, 0x10000000, 0x100);
 	if (r->mipi_tx)
 		r->mipi_rate_mbps = ares_mipi_tx_read_rate_mbps(r);
 
@@ -272,6 +277,9 @@ static int ares_retained_frame(struct ares_retained *r)
 	bool use_te = READ_ONCE(r->te_sync);
 	int ret = 0;
 
+	if (READ_ONCE(r->cklp_off))
+		txrx_base &= ~BIT(16);
+
 	if (!r->dsi_active) {
 		/* mtk_dsi_enable(): resume the engine without resetting the PHY. */
 		writel(readl(r->dsi + 0x10) | BIT(1), r->dsi + 0x10);
@@ -284,6 +292,9 @@ static int ares_retained_frame(struct ares_retained *r)
 	 */
 	writel(use_te ? (txrx_base | BIT(9)) : (txrx_base & ~BIT(9)),
 	       r->dsi + 0x18);
+
+	if (READ_ONCE(r->dsc_force_commit))
+		writel(readl(r->dsc + 0x200) | BIT(1), r->dsc + 0x200);
 
 	/* Order buffer/configuration writes before starting display DMA. */
 	wmb();
@@ -349,10 +360,11 @@ static int ares_retained_frame(struct ares_retained *r)
 	if (use_te)
 		writel(txrx_base & ~BIT(9), r->dsi + 0x18);
 
-	/* Latch sticky RDMA0 underflow (BIT 4 / BIT 3) & OVL0 error flags */
+	/* Latch sticky RDMA0 underflow (BIT 4/3), OVL0 errors, and DSC INTSTA */
 	{
 		u32 r_int = readl(r->rdma + 0x04);
 		u32 o_int = readl(r->ovl[0] + 0x08);
+		u32 d_int = readl(r->dsc + 0x08);
 
 		if (r_int & (BIT(3) | BIT(4))) {
 			r->rdma_underflows++;
@@ -363,6 +375,12 @@ static int ares_retained_frame(struct ares_retained *r)
 			r->ovl_errors++;
 			r->last_ovl_int = o_int;
 			writel(0, r->ovl[0] + 0x08);
+		}
+		if (d_int & (BIT(1) | BIT(2) | BIT(3))) {
+			r->dsc_errors++;
+			r->last_dsc_int = d_int;
+			writel(d_int, r->dsc + 0x0c);
+			writel(0, r->dsc + 0x0c);
 		}
 	}
 
@@ -741,6 +759,70 @@ static int ares_retained_scanout(struct ares_retained *r, u32 address,
 		r->scanout_format = format;
 		r->direct = opaque;
 		r->fresh_frame = true;
+	}
+out:
+	mutex_unlock(&r->dsi_lock);
+	return ret;
+}
+
+static int ares_retained_tune(struct ares_retained *r, const char *cmd)
+{
+	int ret;
+
+	mutex_lock(&r->dsi_lock);
+	if (!r->panel_on || r->fault) {
+		ret = -EBUSY;
+		goto out;
+	}
+	ret = ares_retained_quiesce(r);
+	if (ret)
+		goto out;
+
+	if (!strcmp(cmd, "dsc_empty=1")) {
+		u32 v = (readl(r->dsc + 0x00) & ~0xc000U) | 0x4000U;
+		writel(v, r->dsc + 0x00);
+	} else if (!strcmp(cmd, "dsc_empty=0")) {
+		u32 v = readl(r->dsc + 0x00) & ~0xc000U;
+		writel(v, r->dsc + 0x00);
+	} else if (!strcmp(cmd, "dsc_delay=4")) {
+		u32 v = (readl(r->dsc + 0x30) & ~0xff00U) | (4U << 8);
+		writel(v, r->dsc + 0x30);
+	} else if (!strcmp(cmd, "dsc_delay=1")) {
+		u32 v = (readl(r->dsc + 0x30) & ~0xff00U) | (1U << 8);
+		writel(v, r->dsc + 0x30);
+	} else if (!strcmp(cmd, "dsc_cksm=1")) {
+		writel(readl(r->dsc + 0x60) | BIT(9), r->dsc + 0x60);
+	} else if (!strcmp(cmd, "dsc_cksm=0")) {
+		writel(readl(r->dsc + 0x60) & ~BIT(9), r->dsc + 0x60);
+	} else if (!strcmp(cmd, "dsc_force=1")) {
+		WRITE_ONCE(r->dsc_force_commit, true);
+		writel(readl(r->dsc + 0x200) | BIT(1), r->dsc + 0x200);
+	} else if (!strcmp(cmd, "dsc_force=0")) {
+		WRITE_ONCE(r->dsc_force_commit, false);
+	} else if (!strcmp(cmd, "cklp=0")) {
+		WRITE_ONCE(r->cklp_off, true);
+		writel(readl(r->dsi + 0x18) & ~BIT(16), r->dsi + 0x18);
+	} else if (!strcmp(cmd, "cklp=1")) {
+		WRITE_ONCE(r->cklp_off, false);
+		writel(readl(r->dsi + 0x18) | BIT(16), r->dsi + 0x18);
+	} else if (!strcmp(cmd, "ovl1_off=1")) {
+		writel(0, r->ovl[1] + 0x2c);
+	} else if (!strcmp(cmd, "ovl1_off=0")) {
+		writel(1, r->ovl[1] + 0x2c);
+	} else if (!strcmp(cmd, "wait_fifo=1")) {
+		writel(readl(r->dsi + 0x10) | BIT(27), r->dsi + 0x10);
+	} else if (!strcmp(cmd, "wait_fifo=0")) {
+		writel(readl(r->dsi + 0x10) & ~BIT(27), r->dsi + 0x10);
+	} else if (!strcmp(cmd, "rdma_ultra=1")) {
+		writel(0x5fff0fffU, r->rdma + 0x30);
+		writel(0x5fff0fffU, r->rdma + 0x34);
+	} else if (!strcmp(cmd, "rdma_ultra=0")) {
+		writel(0x43a1037dU, r->rdma + 0x30);
+		writel(0x437d0346U, r->rdma + 0x34);
+	} else if (!strcmp(cmd, "mipi_ssc=0") && r->mipi_tx) {
+		writel(0, r->mipi_tx + 0x34);
+	} else {
+		ret = -EINVAL;
 	}
 out:
 	mutex_unlock(&r->dsi_lock);
