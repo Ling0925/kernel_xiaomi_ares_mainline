@@ -5,6 +5,7 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/moduleparam.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/dma-resv.h>
@@ -23,6 +24,11 @@
 #include "panfrost_dump.h"
 
 #define JOB_TIMEOUT_MS 500
+
+static bool disable_flush_reduction = true;
+module_param(disable_flush_reduction, bool, 0644);
+MODULE_PARM_DESC(disable_flush_reduction,
+		 "Disable JS_CONFIG_ENABLE_FLUSH_REDUCTION to force full L2 clean+invalidate on every job");
 
 #define job_write(dev, reg, data) writel(data, dev->iomem + (reg))
 #define job_read(dev, reg) readl(dev->iomem + (reg))
@@ -231,7 +237,8 @@ static int panfrost_job_hw_submit(struct panfrost_job *job, int js)
 		JS_CONFIG_END_FLUSH_CLEAN_INVALIDATE |
 		panfrost_get_job_chain_flag(job);
 
-	if (panfrost_has_hw_feature(pfdev, HW_FEATURE_FLUSH_REDUCTION))
+	if (panfrost_has_hw_feature(pfdev, HW_FEATURE_FLUSH_REDUCTION) &&
+	    !disable_flush_reduction)
 		cfg |= JS_CONFIG_ENABLE_FLUSH_REDUCTION;
 
 	if (panfrost_has_hw_issue(pfdev, HW_ISSUE_10649))
@@ -239,7 +246,8 @@ static int panfrost_job_hw_submit(struct panfrost_job *job, int js)
 
 	job_write(pfdev, JS_CONFIG_NEXT(js), cfg);
 
-	if (panfrost_has_hw_feature(pfdev, HW_FEATURE_FLUSH_REDUCTION))
+	if (panfrost_has_hw_feature(pfdev, HW_FEATURE_FLUSH_REDUCTION) &&
+	    !disable_flush_reduction)
 		job_write(pfdev, JS_FLUSH_ID_NEXT(js), job->flush_id);
 
 	/* GO ! */

@@ -3,6 +3,7 @@
 #include <linux/aperture.h>
 #include <linux/backlight.h>
 #include <linux/dma-fence.h>
+#include <linux/dma-resv.h>
 #include <linux/dma-direct.h>
 #include <linux/dma-mapping.h>
 #include <linux/iommu.h>
@@ -614,6 +615,21 @@ static void ares_plane_update(struct drm_plane *plane, struct drm_atomic_state *
 	}
 	drm_framebuffer_get(new_state->fb);
 	sdev->pending_fb = new_state->fb;
+	/*
+	 * Always ensure any GPU write fence on the scanout dma-buf has
+	 * signaled before OVL0 DMA begins, even if an explicit IN_FENCE_FD
+	 * caused drm_gem_plane_helper_prepare_fb() to skip implicit write fences.
+	 */
+	{
+		struct drm_gem_object *obj = drm_gem_fb_get_obj(new_state->fb, 0);
+
+		if (obj && obj->resv &&
+		    !dma_resv_test_signaled(obj->resv, DMA_RESV_USAGE_WRITE)) {
+			sdev->retained->late_gpu_fences++;
+			dma_resv_wait_timeout(obj->resv, DMA_RESV_USAGE_WRITE,
+					      false, msecs_to_jiffies(200));
+		}
+	}
 	ret = ares_retained_scanout(sdev->retained, address, pitch, new_state->fb->format->format, true);
 	if (!ret) {
 		ares_release_scanout(sdev);

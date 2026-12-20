@@ -33,6 +33,7 @@ struct ares_retained {
 	u64 rdma_underflows;
 	u64 ovl_errors;
 	u64 dsc_errors;
+	u64 late_gpu_fences;
 	u32 last_rdma_int;
 	u32 last_ovl_int;
 	u32 last_dsc_int;

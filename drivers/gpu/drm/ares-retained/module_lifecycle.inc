@@ -46,7 +46,7 @@ static ssize_t dsi_diag_show(struct device *dev,
 		"txrx_orig=%#x txrx_now=%#x mipi_rate=%uMbps con0=%#x con1=%#x "
 		"timecon=%#x,%#x,%#x,%#x last_frame_us=%u max_frame_us=%u "
 		"panel_fps=%u rdma_uf=%llu(int=%#x,gmc=%#x,%#x,%#x,fifo=%#x) "
-		"ovl_err=%llu(int=%#x,gmc=%#x,%#x,%#x) dsc=%#x fault=%d\n",
+		"ovl_err=%llu(int=%#x,gmc=%#x,%#x,%#x) dsc=%#x late_gpu=%llu fault=%d\n",
 		r->irq, READ_ONCE(r->irq_frames), r->te_detected,
 		READ_ONCE(r->te_sync), READ_ONCE(r->te_irqs),
 		r->txrx_ctrl_orig, readl(r->dsi + 0x18),
@@ -61,7 +61,7 @@ static ssize_t dsi_diag_show(struct device *dev,
 		READ_ONCE(r->ovl_errors), READ_ONCE(r->last_ovl_int),
 		readl(r->ovl[0] + 0xe8), readl(r->ovl[0] + 0xf0),
 		readl(r->ovl[0] + 0x1e4), readl(r->dsc + 0x00),
-		READ_ONCE(r->fault));
+		READ_ONCE(r->late_gpu_fences), READ_ONCE(r->fault));
 }
 static DEVICE_ATTR_RO(dsi_diag);
 

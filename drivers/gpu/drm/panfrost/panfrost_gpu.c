@@ -116,7 +116,9 @@ void panfrost_gpu_amlogic_quirk(struct panfrost_device *pfdev)
 
 static void panfrost_gpu_init_quirks(struct panfrost_device *pfdev)
 {
-	u32 quirks = 0;
+	u32 sc_orig = gpu_read(pfdev, GPU_SHADER_CONFIG);
+	u32 jm_orig = gpu_read(pfdev, GPU_JM_CONFIG);
+	u32 quirks = sc_orig;
 
 	if (panfrost_has_hw_issue(pfdev, HW_ISSUE_8443) ||
 	    panfrost_has_hw_issue(pfdev, HW_ISSUE_11035))
@@ -141,7 +143,7 @@ static void panfrost_gpu_init_quirks(struct panfrost_device *pfdev)
 	if (panfrost_has_hw_feature(pfdev, HW_FEATURE_TLS_HASHING))
 		quirks |= SC_TLS_HASH_ENABLE;
 
-	if (quirks)
+	if (quirks != sc_orig)
 		gpu_write(pfdev, GPU_SHADER_CONFIG, quirks);
 
 
@@ -154,7 +156,7 @@ static void panfrost_gpu_init_quirks(struct panfrost_device *pfdev)
 	gpu_write(pfdev, GPU_TILER_CONFIG, quirks);
 
 
-	quirks = 0;
+	quirks = jm_orig;
 	if ((panfrost_model_eq(pfdev, 0x860) || panfrost_model_eq(pfdev, 0x880)) &&
 	    pfdev->features.revision >= 0x2000)
 		quirks |= JM_MAX_JOB_THROTTLE_LIMIT << JM_JOB_THROTTLE_LIMIT_SHIFT;
@@ -166,8 +168,14 @@ static void panfrost_gpu_init_quirks(struct panfrost_device *pfdev)
 	if (panfrost_has_hw_feature(pfdev, HW_FEATURE_IDVS_GROUP_SIZE))
 		quirks |= JM_DEFAULT_IDVS_GROUP_SIZE << JM_IDVS_GROUP_SIZE_SHIFT;
 
-	if (quirks)
+	if (quirks != jm_orig)
 		gpu_write(pfdev, GPU_JM_CONFIG, quirks);
+
+	dev_info_once(pfdev->dev,
+		      "quirks: SHADER_CONFIG %#x->%#x JM_CONFIG %#x->%#x L2_MMU_CONFIG %#x\n",
+		      sc_orig, gpu_read(pfdev, GPU_SHADER_CONFIG),
+		      jm_orig, gpu_read(pfdev, GPU_JM_CONFIG),
+		      gpu_read(pfdev, GPU_L2_MMU_CONFIG));
 
 	/* Here goes platform specific quirks */
 	if (pfdev->comp->vendor_quirk)
