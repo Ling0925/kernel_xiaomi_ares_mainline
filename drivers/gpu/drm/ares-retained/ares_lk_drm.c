@@ -717,11 +717,11 @@ static void ares_crtc_enable(struct drm_crtc *crtc, struct drm_atomic_state *sta
 	struct drm_crtc_state *old_crtc_state = drm_atomic_get_old_crtc_state(state, crtc);
 	struct drm_crtc_state *new_crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
 	int fps = drm_mode_vrefresh(&new_crtc_state->mode);
+	u32 target_fps = (fps >= 90) ? 120 : 60;
 
 	if (!old_crtc_state || !old_crtc_state->active)
 		ares_crtc_panel(crtc, state, true);
-	if (fps == 60 || fps == 120)
-		(void)ares_retained_set_panel_fps(sdev->retained, (u32)fps);
+	(void)ares_retained_set_panel_fps(sdev->retained, target_fps);
 }
 
 static void ares_crtc_disable(struct drm_crtc *crtc, struct drm_atomic_state *state)
@@ -742,9 +742,9 @@ static enum drm_mode_status ares_crtc_mode_valid(struct drm_crtc *crtc,
 	if (mode->hdisplay != 1080 || mode->vdisplay != 2400)
 		return MODE_BAD;
 	fps = drm_mode_vrefresh(mode);
-	if (fps != 60 && fps != 120)
-		return MODE_BAD;
-	return MODE_OK;
+	if ((fps >= 58 && fps <= 62) || (fps >= 115 && fps <= 125))
+		return MODE_OK;
+	return MODE_BAD;
 }
 
 static int ares_crtc_check(struct drm_crtc *crtc, struct drm_atomic_state *state)
@@ -776,7 +776,7 @@ static const struct drm_encoder_funcs ares_lk_encoder_funcs = {
 static int ares_connector_get_modes(struct drm_connector *connector)
 {
 	static const struct drm_display_mode mode_60 = {
-		.clock = 163530,
+		.clock = 167670,
 		.hdisplay = 1080,
 		.hsync_start = 1080 + 40,
 		.hsync_end = 1080 + 40 + 10,
@@ -790,7 +790,7 @@ static int ares_connector_get_modes(struct drm_connector *connector)
 		.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
 	};
 	static const struct drm_display_mode mode_120 = {
-		.clock = 327060,
+		.clock = 335340,
 		.hdisplay = 1080,
 		.hsync_start = 1080 + 40,
 		.hsync_end = 1080 + 40 + 10,
