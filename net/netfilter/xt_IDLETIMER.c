@@ -28,6 +28,12 @@
 #include <linux/kobject.h>
 #include <linux/workqueue.h>
 #include <linux/sysfs.h>
+#include <linux/ktime.h>
+#include <linux/spinlock.h>
+#include <linux/skbuff.h>
+#include <net/sock.h>
+
+#define NLMSG_MAX_SIZE 64
 
 struct idletimer_tg {
 	struct list_head entry;
@@ -38,8 +44,12 @@ struct idletimer_tg {
 	struct kobject *kobj;
 	struct device_attribute attr;
 
+	spinlock_t lock;
 	unsigned int refcnt;
 	u8 timer_type;
+	bool send_nl_msg;
+	bool active;
+	u32 uid;
 };
 
 static LIST_HEAD(idletimer_tg_list);
@@ -90,19 +100,60 @@ static ssize_t idletimer_tg_show(struct device *dev,
 	return sysfs_emit(buf, "0\n");
 }
 
+static void notify_netlink_uevent(const char *iface, struct idletimer_tg *timer)
+{
+	char iface_msg[NLMSG_MAX_SIZE];
+	char state_msg[NLMSG_MAX_SIZE];
+	char timestamp_msg[NLMSG_MAX_SIZE];
+	char uid_msg[NLMSG_MAX_SIZE];
+	char *envp[] = { iface_msg, state_msg, timestamp_msg, uid_msg, NULL };
+	unsigned long flags;
+	bool state;
+	u32 uid;
+	u64 time_ns;
+
+	if (snprintf(iface_msg, NLMSG_MAX_SIZE, "INTERFACE=%s", iface) >= NLMSG_MAX_SIZE)
+		return;
+
+	spin_lock_irqsave(&timer->lock, flags);
+	state = timer->active;
+	uid = timer->uid;
+	spin_unlock_irqrestore(&timer->lock, flags);
+
+	time_ns = ktime_get_boottime_ns();
+	snprintf(state_msg, NLMSG_MAX_SIZE, "STATE=%s",
+		 state ? "active" : "inactive");
+	if (state)
+		snprintf(uid_msg, NLMSG_MAX_SIZE, "UID=%u", uid);
+	else
+		snprintf(uid_msg, NLMSG_MAX_SIZE, "UID=");
+	snprintf(timestamp_msg, NLMSG_MAX_SIZE, "TIME_NS=%llu",
+		 (unsigned long long)time_ns);
+
+	kobject_uevent_env(idletimer_tg_kobj, KOBJ_CHANGE, envp);
+}
+
 static void idletimer_tg_work(struct work_struct *work)
 {
 	struct idletimer_tg *timer = container_of(work, struct idletimer_tg,
 						  work);
 
 	sysfs_notify(idletimer_tg_kobj, NULL, timer->attr.attr.name);
+
+	if (timer->send_nl_msg)
+		notify_netlink_uevent(timer->attr.attr.name, timer);
 }
 
 static void idletimer_tg_expired(struct timer_list *t)
 {
 	struct idletimer_tg *timer = timer_container_of(timer, t, timer);
+	unsigned long flags;
 
 	pr_debug("timer %s expired\n", timer->attr.attr.name);
+
+	spin_lock_irqsave(&timer->lock, flags);
+	timer->active = false;
+	spin_unlock_irqrestore(&timer->lock, flags);
 
 	schedule_work(&timer->work);
 }
@@ -110,8 +161,14 @@ static void idletimer_tg_expired(struct timer_list *t)
 static void idletimer_tg_alarmproc(struct alarm *alarm, ktime_t now)
 {
 	struct idletimer_tg *timer = alarm->data;
+	unsigned long flags;
 
 	pr_debug("alarm %s expired\n", timer->attr.attr.name);
+
+	spin_lock_irqsave(&timer->lock, flags);
+	timer->active = false;
+	spin_unlock_irqrestore(&timer->lock, flags);
+
 	schedule_work(&timer->work);
 }
 
@@ -184,11 +241,12 @@ static int idletimer_tg_create_v1(struct idletimer_tg_info_v1 *info)
 {
 	int ret;
 
-	info->timer = kmalloc(sizeof(*info->timer), GFP_KERNEL);
+	info->timer = kzalloc(sizeof(*info->timer), GFP_KERNEL);
 	if (!info->timer) {
 		ret = -ENOMEM;
 		goto out;
 	}
+	spin_lock_init(&info->timer->lock);
 
 	ret = idletimer_check_sysfs_name(info->label, sizeof(info->label));
 	if (ret < 0)
@@ -215,6 +273,8 @@ static int idletimer_tg_create_v1(struct idletimer_tg_info_v1 *info)
 	list_add(&info->timer->entry, &idletimer_tg_list);
 	pr_debug("timer type value is %u", info->timer_type);
 	info->timer->timer_type = info->timer_type;
+	info->timer->send_nl_msg = !!info->send_nl_msg;
+	info->timer->active = true;
 	info->timer->refcnt = 1;
 
 	INIT_WORK(&info->timer->work, idletimer_tg_work);
@@ -266,9 +326,25 @@ static unsigned int idletimer_tg_target_v1(struct sk_buff *skb,
 					 const struct xt_action_param *par)
 {
 	const struct idletimer_tg_info_v1 *info = par->targinfo;
+	bool was_inactive = false;
+	unsigned long flags;
 
 	pr_debug("resetting timer %s, timeout period %u\n",
 		 info->label, info->timeout);
+
+	if (info->timer->send_nl_msg) {
+		spin_lock_irqsave(&info->timer->lock, flags);
+		if (!info->timer->active) {
+			info->timer->active = true;
+			info->timer->uid = (skb && skb->sk && sk_fullsock(skb->sk)) ?
+				from_kuid_munged(&init_user_ns,
+						 skb->sk->sk_uid) : 0;
+			was_inactive = true;
+		}
+		spin_unlock_irqrestore(&info->timer->lock, flags);
+		if (was_inactive)
+			schedule_work(&info->timer->work);
+	}
 
 	if (info->timer->timer_type & XT_IDLETIMER_ALARM) {
 		ktime_t tout = ktime_set(info->timeout, 0);
@@ -349,9 +425,6 @@ static int idletimer_tg_checkentry_v1(const struct xt_tgchk_param *par)
 	int ret;
 
 	pr_debug("checkentry targinfo%s\n", info->label);
-
-	if (info->send_nl_msg)
-		return -EOPNOTSUPP;
 
 	ret = idletimer_tg_helper((struct idletimer_tg_info *)info);
 	if(ret < 0)
