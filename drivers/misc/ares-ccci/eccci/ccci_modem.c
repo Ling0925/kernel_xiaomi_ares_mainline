@@ -1376,8 +1376,7 @@ static int ccci_md_config(struct ccci_modem *md)
 			= md3_6291_noncacheable_fat;
 #endif
 
-	if (!md->mem_layout.md_bank0.base_ap_view_vir ||
-	    !md->mem_layout.md_bank4_noncacheable_total.base_ap_view_vir ||
+	if (!md->mem_layout.md_bank4_noncacheable_total.base_ap_view_vir ||
 	    (md->mem_layout.md_bank4_cacheable_total.size &&
 	     !md->mem_layout.md_bank4_cacheable_total.base_ap_view_vir))
 		return -ENOMEM;
