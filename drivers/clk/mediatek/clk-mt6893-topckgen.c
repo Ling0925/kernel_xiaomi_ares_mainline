@@ -887,6 +887,20 @@ static const struct mtk_mux ares_gpu_muxes[] = {
 	MUX_GATE_CLR_SET_UPD_FLAGS(4, "spmi_mst_sel", spmi_mst_parents,
 				   0x110, 0x114, 0x118, 0, 3, 7, 0x0c, 2,
 				   CLK_IS_CRITICAL),
+	MUX_GATE_CLR_SET_UPD(12, "audio_sel",
+			     audio_parents, 0x080, 0x084, 0x088, 24, 2, 31, 0x08, 0),
+	MUX_GATE_CLR_SET_UPD(13, "aud_intbus_sel",
+			     aud_intbus_parents, 0x090, 0x094, 0x098, 0, 2, 7, 0x08, 1),
+	MUX_GATE_CLR_SET_UPD(14, "aud_1_sel",
+			     aud_1_parents, 0x0d0, 0x0d4, 0x0d8, 24, 1, 31, 0x08, 20),
+	MUX_GATE_CLR_SET_UPD(15, "aud_2_sel",
+			     aud_2_parents, 0x0e0, 0x0e4, 0x0e8, 0, 1, 7, 0x08, 21),
+	MUX_GATE_CLR_SET_UPD(16, "aud_engen1_sel",
+			     aud_engen1_parents, 0x0c0, 0x0c4, 0x0c8, 24, 2, 31, 0x08, 16),
+	MUX_GATE_CLR_SET_UPD(17, "aud_engen2_sel",
+			     aud_engen2_parents, 0x0d0, 0x0d4, 0x0d8, 0, 2, 7, 0x08, 17),
+	MUX_GATE_CLR_SET_UPD(18, "audio_h_sel",
+			     audio_h_parents, 0x100, 0x104, 0x108, 0, 2, 7, 0x08, 29),
 };
 
 static const struct mtk_fixed_clk ares_gpu_fixed[] = {
@@ -900,6 +914,12 @@ static const struct mtk_fixed_factor ares_gpu_factors[] = {
 	FACTOR(9, "osc_d16", "ulposc", 1, 16),
 	FACTOR(10, "osc_d20", "ulposc", 1, 20),
 	FACTOR(11, "clk13m", "clk26m", 1, 2),
+	FACTOR(19, "apll1_d2", "apll1", 1, 2),
+	FACTOR(20, "apll1_d4", "apll1", 1, 4),
+	FACTOR(21, "apll1_d8", "apll1", 1, 8),
+	FACTOR(22, "apll2_d2", "apll2", 1, 2),
+	FACTOR(23, "apll2_d4", "apll2", 1, 4),
+	FACTOR(24, "apll2_d8", "apll2", 1, 8),
 };
 
 static const struct mtk_clk_desc ares_gpu_desc = {

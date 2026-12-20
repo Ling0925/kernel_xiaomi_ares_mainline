@@ -50,10 +50,11 @@ static const unsigned int gre_timeouts[GRE_CT_MAX] = {
 /* used when expectation is added */
 static DEFINE_SPINLOCK(keymap_lock);
 
-static inline struct nf_gre_net *gre_pernet(struct net *net)
+struct nf_gre_net *nf_gre_pernet(struct net *net)
 {
-	return &net->ct.nf_ct_proto.gre;
+	return &nf_ct_pernet(net)->gre;
 }
+EXPORT_SYMBOL_GPL(nf_gre_pernet);
 
 static inline int gre_key_cmpfn(const struct nf_ct_gre_keymap *km,
 				const struct nf_conntrack_tuple *t)
@@ -68,7 +69,7 @@ static inline int gre_key_cmpfn(const struct nf_ct_gre_keymap *km,
 /* look up the source key for a given tuple */
 static __be16 gre_keymap_lookup(struct net *net, struct nf_conntrack_tuple *t)
 {
-	struct nf_gre_net *net_gre = gre_pernet(net);
+	struct nf_gre_net *net_gre = nf_gre_pernet(net);
 	struct nf_ct_gre_keymap *km;
 	__be16 key = 0;
 
@@ -90,7 +91,7 @@ int nf_ct_gre_keymap_add(struct nf_conn *ct, enum ip_conntrack_dir dir,
 			 struct nf_conntrack_tuple *t)
 {
 	struct net *net = nf_ct_net(ct);
-	struct nf_gre_net *net_gre = gre_pernet(net);
+	struct nf_gre_net *net_gre = nf_gre_pernet(net);
 	struct nf_ct_pptp_master *ct_pptp_info = nfct_help_data(ct);
 	struct nf_ct_gre_keymap **kmp, *km;
 
@@ -195,7 +196,7 @@ static void gre_print_conntrack(struct seq_file *s, struct nf_conn *ct)
 
 static unsigned int *gre_get_timeouts(struct net *net)
 {
-	return gre_pernet(net)->timeouts;
+	return nf_gre_pernet(net)->timeouts;
 }
 
 /* Returns verdict for packet, and may modify conntrack */
@@ -249,7 +250,7 @@ static int gre_timeout_nlattr_to_obj(struct nlattr *tb[],
 				     struct net *net, void *data)
 {
 	unsigned int *timeouts = data;
-	struct nf_gre_net *net_gre = gre_pernet(net);
+	struct nf_gre_net *net_gre = nf_gre_pernet(net);
 
 	if (!timeouts)
 		timeouts = gre_get_timeouts(net);
@@ -293,7 +294,7 @@ gre_timeout_nla_policy[CTA_TIMEOUT_GRE_MAX+1] = {
 
 void nf_conntrack_gre_init_net(struct net *net)
 {
-	struct nf_gre_net *net_gre = gre_pernet(net);
+	struct nf_gre_net *net_gre = nf_gre_pernet(net);
 	int i;
 
 	INIT_LIST_HEAD(&net_gre->keymap_list);

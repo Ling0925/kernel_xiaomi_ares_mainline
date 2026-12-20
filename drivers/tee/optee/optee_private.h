@@ -244,6 +244,8 @@ struct optee {
 	struct rpmb_dev *rpmb_dev;
 	struct notifier_block rpmb_intf;
 	unsigned int rpc_param_count;
+	/* Xiaomi MiTEE stock driver does not use SHM caching or PTA enumeration. */
+	bool legacy_mitee;
 	bool scan_bus_done;
 	bool rpmb_scan_bus_done;
 	bool in_kernel_rpmb_routing;

@@ -9,16 +9,23 @@
 
 #include <linux/bitfield.h>
 #include <linux/clk.h>
+#include <linux/delay.h>
 #include <linux/iopoll.h>
 #include <linux/io.h>
 #include <linux/input.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_address.h>
+#include <linux/mfd/syscon.h>
+#include <linux/regmap.h>
 #include <linux/platform_device.h>
 #include <linux/regulator/driver.h>
 #include <linux/regulator/of_regulator.h>
 #include <linux/mutex.h>
+#include <linux/of_platform.h>
+#include <linux/spmi.h>
+#include "ares-radio-pmic-state.h"
 
 #include <linux/mfd/mt6359/registers.h>
 #include <linux/mfd/mt6359p/registers.h>
@@ -50,6 +57,25 @@
 #define ARES_MT6359P_DEW_READ_TEST_ADDR	0x040e
 #define ARES_MT6359P_DEW_READ_TEST_VALUE	0x5aa5
 
+#define ARES_VCN13_OP_EN			0x1c22
+#define ARES_VCN13_OP_CFG			0x1c28
+#define ARES_VCN18_OP_EN			0x1c34
+#define ARES_VCN18_OP_CFG			0x1c3a
+#define ARES_VCN_RC_MASK			GENMASK(7, 4)
+#define ARES_VCN_ENABLE			BIT(0)
+#define ARES_VCN_LOW_POWER		BIT(1)
+#define ARES_VS2_VOSEL			0x18b4
+#define ARES_VS2_VOTER			0x18aa
+#define ARES_VS2_VOTER_CFG			0x18b0
+#define ARES_VS2_SLEEP			0x188e
+#define ARES_VS2_VOTER_SET		0x18ac
+#define ARES_VS2_VOTER_CLR		0x18ae
+#define ARES_VCN33_1_OP_EN		0x1be8
+#define ARES_VCN33_1_OP_CFG		0x1bee
+#define ARES_VCN33_2_OP_EN		0x1c0e
+#define ARES_VCN33_2_OP_CFG		0x1c14
+#define ARES_VPU_VOSEL			0x14ac
+
 struct ares_vusb {
 	struct device *dev;
 	void __iomem *base;
@@ -57,6 +83,9 @@ struct ares_vusb {
 	struct regulator_dev *rdev;
 	bool validated;
 	bool failed;
+	bool vs2_saved_valid;
+	u16 vs2_saved;
+	struct ares_radio_state radio;
 };
 
 static unsigned int ares_pmif_fsm(u32 status)
@@ -127,6 +156,7 @@ static int ares_vusb_prepare_locked(struct ares_vusb *vusb)
 static bool ares_vusb_read_allowed(u32 addr)
 {
 	switch (addr) {
+	case 0x05b8: /* RTC_SPAR0, 32K crystal state */
 	case MT6359P_HWCID:
 	case MT6359_TOPSTATUS:
 	case ARES_MT6359P_DEW_READ_TEST_ADDR:
@@ -135,19 +165,71 @@ static bool ares_vusb_read_allowed(u32 addr)
 	case MT6359P_RG_LDO_VSRAM_OTHERS_EN_ADDR:
 	case MT6359P_DA_VSRAM_OTHERS_B_EN_ADDR:
 	case MT6359P_RG_LDO_VSRAM_OTHERS_VOSEL_ADDR:
+	case MT6359P_LDO_VCN13_CON0:
+	case MT6359P_LDO_VCN13_MON:
+	case MT6359P_LDO_VCN18_CON0:
+	case MT6359P_LDO_VCN18_MON:
+	case MT6359P_RG_VCN13_VOSEL_ADDR:
+	case ARES_VCN13_OP_EN:
+	case ARES_VCN13_OP_CFG:
+	case ARES_VCN18_OP_EN:
+	case ARES_VCN18_OP_CFG:
+	case ARES_VS2_VOSEL:
+	case MT6359_BUCK_VS2_CON0:
+	case MT6359_BUCK_VS2_DBG0:
+	case MT6359_BUCK_VS2_DBG1:
+	case ARES_VS2_VOTER:
+	case ARES_VS2_VOTER_CFG:
+	case ARES_VS2_SLEEP:
+	case MT6359P_LDO_VCN33_1_CON0:
+	case MT6359P_LDO_VCN33_1_MON:
+	case MT6359P_LDO_VCN33_1_MULTI_SW:
+	case MT6359P_RG_VCN33_1_VOSEL_ADDR:
+	case ARES_VCN33_1_OP_EN:
+	case ARES_VCN33_1_OP_CFG:
+	case MT6359P_LDO_VCN33_2_CON0:
+	case MT6359P_LDO_VCN33_2_MON:
+	case MT6359P_LDO_VCN33_2_MULTI_SW:
+	case MT6359P_RG_VCN33_2_VOSEL_ADDR:
+	case ARES_VCN33_2_OP_EN:
+	case ARES_VCN33_2_OP_CFG:
+	case ARES_VPU_VOSEL:
+	case 0x1b88:
+	case 0x1b8a:
+	case 0x1b8c:
+	case 0x1b8e:
+	case 0x1b94:
+	case 0x1bac:
+	case 0x1bae:
+	case 0x1bb0:
+	case 0x1bb2:
+	case 0x1bb8:
+	case 0x1bbe:
+	case 0x1bc0:
+	case 0x1bc2:
+	case 0x1bc4:
+	case 0x1bca:
+	case 0x1d1c:
+	case 0x1d1e:
+	case 0x1d20:
+	case 0x1d22:
+	case 0x1d28:
+	case 0x0788:
+	case 0x079c:
+	case 0x079e:
+	case 0x07a8:
 		return true;
 	default:
 		return false;
 	}
 }
 
-static int ares_vusb_read_locked(struct ares_vusb *vusb, u32 addr, u16 *value)
+static int ares_pmif_read_locked(struct ares_vusb *vusb, u32 addr, u16 *value)
 {
 	u32 rdata;
 	int ret;
 
-	if (!value || !ares_vusb_read_allowed(addr) || addr > U16_MAX ||
-	    (addr & 1))
+	if (!value || addr > U16_MAX || (addr & 1))
 		return -EINVAL;
 
 	ret = ares_vusb_prepare_locked(vusb);
@@ -190,13 +272,18 @@ static int ares_vusb_read_locked(struct ares_vusb *vusb, u32 addr, u16 *value)
 						"initialization changed");
 }
 
-static int ares_vusb_write_locked(struct ares_vusb *vusb, u32 addr, u16 value)
+static int ares_vusb_read_locked(struct ares_vusb *vusb, u32 addr, u16 *value)
+{
+	if (!ares_vusb_read_allowed(addr))
+		return -EINVAL;
+	return ares_pmif_read_locked(vusb, addr, value);
+}
+
+static int ares_pmif_write_locked(struct ares_vusb *vusb, u32 addr, u16 value)
 {
 	int ret;
 
-	if (addr != MT6359P_RG_LDO_VUSB_EN_0_ADDR &&
-	    addr != MT6359P_RG_LDO_VSRAM_OTHERS_EN_ADDR &&
-	    addr != MT6359P_RG_LDO_VSRAM_OTHERS_VOSEL_ADDR)
+	if (addr > U16_MAX || (addr & 1))
 		return -EINVAL;
 
 	ret = ares_vusb_prepare_locked(vusb);
@@ -217,6 +304,181 @@ static int ares_vusb_write_locked(struct ares_vusb *vusb, u32 addr, u16 value)
 	return ares_vusb_check_pmif_state_locked(vusb, ARES_PMIF_FSM_IDLE,
 						"initialization changed");
 }
+
+static int ares_vusb_write_locked(struct ares_vusb *vusb, u32 addr, u16 value)
+{
+	if (addr != MT6359P_RG_LDO_VUSB_EN_0_ADDR &&
+	    addr != MT6359P_RG_LDO_VSRAM_OTHERS_EN_ADDR &&
+	    addr != MT6359P_RG_LDO_VSRAM_OTHERS_VOSEL_ADDR &&
+	    addr != MT6359P_LDO_VCN13_CON0 &&
+	    addr != MT6359P_LDO_VCN18_CON0 &&
+	    addr != MT6359P_RG_VCN13_VOSEL_ADDR &&
+	    addr != ARES_VCN13_OP_EN && addr != ARES_VCN13_OP_CFG &&
+	    addr != ARES_VCN18_OP_EN && addr != ARES_VCN18_OP_CFG &&
+	    addr != ARES_VS2_VOSEL && addr != ARES_VS2_SLEEP &&
+	    addr != ARES_VS2_VOTER_SET && addr != ARES_VS2_VOTER_CLR &&
+	    addr != MT6359P_LDO_VCN33_1_CON0 &&
+	    addr != MT6359P_RG_VCN33_1_VOSEL_ADDR &&
+	    addr != ARES_VCN33_1_OP_EN && addr != ARES_VCN33_1_OP_CFG &&
+	    addr != MT6359P_LDO_VCN33_2_CON0 &&
+	    addr != MT6359P_RG_VCN33_2_VOSEL_ADDR &&
+	    addr != ARES_VCN33_2_OP_EN && addr != ARES_VCN33_2_OP_CFG &&
+	    addr != ARES_VPU_VOSEL)
+		return -EINVAL;
+
+
+	return ares_pmif_write_locked(vusb, addr, value);
+}
+
+/*
+ * Only the addresses used by the MT6359 codec are visible through this map.
+ * Preserve unrelated bits on the shared GPIO/XO registers, and never permit
+ * disabling the analogue short-circuit protection.
+ */
+struct ares_audio_reg {
+	u16 addr;
+	u16 write_mask;
+	u16 must_clear;
+	bool setclr;
+};
+
+static const struct ares_audio_reg ares_audio_regs[] = {
+	{ 0x0032, 0x3ff0, 0x0000, false }, /* SMT_CON1 */
+	{ 0x0088, 0xee00, 0x0000, false }, /* GPIO_DIR0 */
+	{ 0x008e, 0x0003, 0x0000, false }, /* GPIO_DIR1 */
+	{ 0x00da, 0x0249, 0x0000, true }, /* GPIO_MODE2_SET */
+	{ 0x00dc, 0x0ffe, 0x0000, true }, /* GPIO_MODE2_CLR */
+	{ 0x00e0, 0x0201, 0x0000, true }, /* GPIO_MODE3_SET */
+	{ 0x00e2, 0x0e06, 0x0000, true }, /* GPIO_MODE3_CLR */
+	{ 0x00e6, 0x0009, 0x0000, true }, /* GPIO_MODE4_SET */
+	{ 0x00e8, 0x003f, 0x0000, true }, /* GPIO_MODE4_CLR */
+	{ 0x07a8, 0x2000, 0x0000, false }, /* DCXO_CW12 */
+	{ 0x230c, 0xffff, 0x0000, false }, /* AUD_TOP_CKPDN_CON0 */
+	{ 0x2388, 0xffff, 0x0000, false }, /* AFE_UL_DL_CON0 */
+	{ 0x238a, 0xffff, 0x0000, false }, /* AFE_DL_SRC2_CON0_L */
+	{ 0x238c, 0xffff, 0x0000, false }, /* AFE_UL_SRC_CON0_H */
+	{ 0x238e, 0xffff, 0x0000, false }, /* AFE_UL_SRC_CON0_L */
+	{ 0x2390, 0xffff, 0x0000, false }, /* AFE_ADDA6_L_SRC_CON0_H */
+	{ 0x2392, 0xffff, 0x0000, false }, /* AFE_ADDA6_UL_SRC_CON0_L */
+	{ 0x2394, 0xffff, 0x0000, false }, /* AFE_TOP_CON0 */
+	{ 0x2396, 0xffff, 0x0000, false }, /* AUDIO_TOP_CON0 */
+	{ 0x239a, 0xffff, 0x0000, false }, /* AFUNC_AUD_CON0 */
+	{ 0x239e, 0xffff, 0x0000, false }, /* AFUNC_AUD_CON2 */
+	{ 0x23ac, 0xffff, 0x0000, false }, /* AFUNC_AUD_CON9 */
+	{ 0x23b0, 0xffff, 0x0000, false }, /* AFUNC_AUD_CON11 */
+	{ 0x23ca, 0xffff, 0x0000, false }, /* AFE_ADDA_MTKAIF_CFG0 */
+	{ 0x23d8, 0xffff, 0x0000, false }, /* AFE_SGEN_CFG0 */
+	{ 0x23da, 0xffff, 0x0000, false }, /* AFE_SGEN_CFG1 */
+	{ 0x23e0, 0xffff, 0x0000, false }, /* AFE_DCCLK_CFG0 */
+	{ 0x23e2, 0xffff, 0x0000, false }, /* AFE_DCCLK_CFG1 */
+	{ 0x23e4, 0xffff, 0x0000, false }, /* AUDIO_DIG_CFG */
+	{ 0x23e6, 0xffff, 0x0000, false }, /* AUDIO_DIG_CFG1 */
+	{ 0x23e8, 0xffff, 0x0000, false }, /* AFE_AUD_PAD_TOP */
+	{ 0x23f6, 0xffff, 0x0000, false }, /* AFE_MIC_ARRAY_CFG */
+	{ 0x23fa, 0xffff, 0x0000, false }, /* AFE_MTKAIF_MUX_CFG */
+	{ 0x24de, 0xffff, 0x0000, false }, /* AFE_NCP_CFG0 */
+	{ 0x2508, 0xffff, 0x0000, false }, /* AUDENC_ANA_CON0 */
+	{ 0x250a, 0xffff, 0x0000, false }, /* AUDENC_ANA_CON1 */
+	{ 0x250c, 0xffff, 0x0000, false }, /* AUDENC_ANA_CON2 */
+	{ 0x2512, 0xffff, 0x0000, false }, /* AUDENC_ANA_CON5 */
+	{ 0x2522, 0xffff, 0x0000, false }, /* AUDENC_ANA_CON13 */
+	{ 0x2524, 0xffff, 0x0000, false }, /* AUDENC_ANA_CON14 */
+	{ 0x2526, 0xffff, 0x0000, false }, /* AUDENC_ANA_CON15 */
+	{ 0x2528, 0xffff, 0x0000, false }, /* AUDENC_ANA_CON16 */
+	{ 0x252a, 0xffff, 0x0000, false }, /* AUDENC_ANA_CON17 */
+	{ 0x2536, 0xffff, 0x0000, false }, /* AUDENC_ANA_CON23 */
+	{ 0x2588, 0xffff, 0x3000, false }, /* AUDDEC_ANA_CON0 */
+	{ 0x258a, 0xffff, 0x0000, false }, /* AUDDEC_ANA_CON1 */
+	{ 0x258c, 0xffff, 0x0000, false }, /* AUDDEC_ANA_CON2 */
+	{ 0x2590, 0xffff, 0x0000, false }, /* AUDDEC_ANA_CON4 */
+	{ 0x2594, 0xffff, 0x0010, false }, /* AUDDEC_ANA_CON6 */
+	{ 0x2596, 0xffff, 0x0010, false }, /* AUDDEC_ANA_CON7 */
+	{ 0x259a, 0xffff, 0x0000, false }, /* AUDDEC_ANA_CON9 */
+	{ 0x259c, 0xffff, 0x0000, false }, /* AUDDEC_ANA_CON10 */
+	{ 0x259e, 0xffff, 0x0000, false }, /* AUDDEC_ANA_CON11 */
+	{ 0x25a0, 0xffff, 0x0000, false }, /* AUDDEC_ANA_CON12 */
+	{ 0x25a2, 0xffff, 0x0000, false }, /* AUDDEC_ANA_CON13 */
+	{ 0x25a4, 0xffff, 0x0000, false }, /* AUDDEC_ANA_CON14 */
+	{ 0x2608, 0xffff, 0x0000, false }, /* ZCD_CON0 */
+	{ 0x260a, 0xffff, 0x0000, false }, /* ZCD_CON1 */
+	{ 0x260c, 0xffff, 0x0000, false }, /* ZCD_CON2 */
+	{ 0x260e, 0xffff, 0x0000, false }, /* ZCD_CON3 */
+};
+
+static const struct ares_audio_reg *ares_audio_reg_lookup(unsigned int reg)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(ares_audio_regs); i++)
+		if (ares_audio_regs[i].addr == reg)
+			return &ares_audio_regs[i];
+
+	return NULL;
+}
+
+static int ares_audio_read(void *context, unsigned int reg, unsigned int *val)
+{
+	struct ares_vusb *vusb = context;
+	const struct ares_audio_reg *r = ares_audio_reg_lookup(reg);
+	u16 value;
+	int ret;
+
+	if (!r || r->setclr)
+		return -EACCES;
+
+	mutex_lock(&vusb->lock);
+	ret = !vusb->validated || vusb->failed ? -EIO :
+		ares_pmif_read_locked(vusb, reg, &value);
+	mutex_unlock(&vusb->lock);
+	if (!ret)
+		*val = value;
+
+	return ret;
+}
+
+static int ares_audio_write(void *context, unsigned int reg, unsigned int val)
+{
+	struct ares_vusb *vusb = context;
+	const struct ares_audio_reg *r = ares_audio_reg_lookup(reg);
+	u16 before;
+	int ret = -EIO;
+
+	if (!r || val > U16_MAX || (val & r->must_clear) ||
+	    (r->setclr && (val & ~r->write_mask)))
+		return -EACCES;
+
+	mutex_lock(&vusb->lock);
+	if (!vusb->validated || vusb->failed)
+		goto out;
+
+	if (!r->setclr && r->write_mask != U16_MAX) {
+		ret = ares_pmif_read_locked(vusb, reg, &before);
+		if (ret)
+			goto out;
+		if ((before ^ val) & ~r->write_mask) {
+			ret = -EACCES;
+			goto out;
+		}
+	}
+	ret = ares_pmif_write_locked(vusb, reg, val);
+out:
+	mutex_unlock(&vusb->lock);
+	return ret;
+}
+
+static const struct regmap_bus ares_audio_bus = {
+	.reg_read = ares_audio_read,
+	.reg_write = ares_audio_write,
+};
+
+static const struct regmap_config ares_audio_regmap_config = {
+	.name = "mt6359p-audio",
+	.reg_bits = 16,
+	.val_bits = 16,
+	.reg_stride = 2,
+	.max_register = 0x260e,
+	.cache_type = REGCACHE_NONE,
+};
 
 static int ares_vusb_set_enable_locked(struct ares_vusb *vusb, bool enable)
 {
@@ -424,6 +686,331 @@ static const struct regulator_desc ares_vsram_desc = {
 	.enable_time = 240,
 };
 
+struct ares_vcn_registers {
+	u32 control;
+	u32 status;
+	u32 op_enable;
+	u32 op_config;
+};
+
+static const struct ares_vcn_registers ares_vcn_regs[] = {
+	{ MT6359P_LDO_VCN18_CON0, MT6359P_LDO_VCN18_MON,
+	  ARES_VCN18_OP_EN, ARES_VCN18_OP_CFG },
+	{ MT6359P_LDO_VCN13_CON0, MT6359P_LDO_VCN13_MON,
+	  ARES_VCN13_OP_EN, ARES_VCN13_OP_CFG },
+};
+
+static int ares_vcn_update_locked(struct ares_vusb *vusb, u32 addr,
+				  u16 mask, u16 value)
+{
+	u16 before, after, expected;
+	int ret;
+
+	ret = ares_vusb_read_locked(vusb, addr, &before);
+	if (ret)
+		return ret;
+	expected = (before & ~mask) | (value & mask);
+	if (before == expected)
+		return 0;
+	ret = ares_vusb_write_locked(vusb, addr, expected);
+	if (ret)
+		return ret;
+	ret = ares_vusb_read_locked(vusb, addr, &after);
+	if (ret)
+		return ret;
+	if (after != expected)
+		return ares_vusb_transport_error(vusb, -EIO, "VCN readback");
+	return 0;
+}
+
+#include "ares-conn-vs2.h"
+#include "ares-radio-pmic-ops.h"
+#include "ares-radio-pmic-client.h"
+
+static int ares_vcn_enable(struct regulator_dev *rdev)
+{
+	struct ares_vusb *vusb = rdev_get_drvdata(rdev);
+	const struct ares_vcn_registers *regs = &ares_vcn_regs[rdev_get_id(rdev)];
+	int ret;
+
+	mutex_lock(&vusb->lock);
+	if (!vusb->validated || vusb->failed) {
+		ret = -EIO;
+		goto out;
+	}
+	ret = ares_conn_vs2_prepare_locked(vusb);
+	if (ret) {
+		if (!vusb->failed) {
+			int cleanup = ares_conn_vs2_restore_locked(vusb);
+
+			if (cleanup)
+				ret = cleanup;
+		}
+		goto out;
+	}
+	ret = ares_vcn_update_locked(vusb, regs->op_enable,
+				     ARES_VCN_RC_MASK, ARES_VCN_RC_MASK);
+	if (ret)
+		goto out;
+	ret = ares_vcn_update_locked(vusb, regs->op_config, ARES_VCN_RC_MASK, 0);
+	if (ret)
+		goto out;
+	ret = ares_vcn_update_locked(vusb, regs->control,
+				     ARES_VCN_ENABLE | ARES_VCN_LOW_POWER,
+				     ARES_VCN_ENABLE);
+out:
+	mutex_unlock(&vusb->lock);
+	return ret;
+}
+
+static int ares_vcn_disable(struct regulator_dev *rdev)
+{
+	struct ares_vusb *vusb = rdev_get_drvdata(rdev);
+	const struct ares_vcn_registers *regs = &ares_vcn_regs[rdev_get_id(rdev)];
+	int ret;
+
+	mutex_lock(&vusb->lock);
+	if (!vusb->validated || vusb->failed)
+		ret = -EIO;
+	else if (vusb->radio.active[ARES_PMIC_BT] ||
+		 vusb->radio.fault[ARES_PMIC_BT] ||
+		 vusb->radio.active[ARES_PMIC_WIFI] ||
+		 vusb->radio.fault[ARES_PMIC_WIFI] ||
+		 vusb->radio.orphaned[ARES_PMIC_BT] ||
+		 vusb->radio.orphaned[ARES_PMIC_WIFI])
+		ret = -EBUSY;
+	else {
+		ret = ares_vcn_update_locked(vusb, regs->control, ARES_VCN_ENABLE, 0);
+		if (!ret)
+			ret = ares_conn_vs2_restore_locked(vusb);
+	}
+	mutex_unlock(&vusb->lock);
+	return ret;
+}
+
+static int ares_vcn_is_enabled(struct regulator_dev *rdev)
+{
+	return ares_vsram_read(rdev, ares_vcn_regs[rdev_get_id(rdev)].status,
+			      ARES_VCN_ENABLE);
+}
+
+static int ares_vcn_get_voltage_sel(struct regulator_dev *rdev)
+{
+	int value;
+
+	if (rdev_get_id(rdev) == 0)
+		return 0;
+	value = ares_vsram_read(rdev, MT6359P_RG_VCN13_VOSEL_ADDR,
+			       MT6359_RG_VCN13_VOSEL_MASK << MT6359_RG_VCN13_VOSEL_SHIFT);
+	return value < 0 ? value : value >> MT6359_RG_VCN13_VOSEL_SHIFT;
+}
+
+static int ares_vcn_set_voltage_sel(struct regulator_dev *rdev, unsigned int selector)
+{
+	struct ares_vusb *vusb = rdev_get_drvdata(rdev);
+	u16 voltage, enabled;
+	int ret;
+
+	if (rdev_get_id(rdev) == 0)
+		return selector == 0 ? 0 : -EINVAL;
+	if (selector > 4 || selector == 2)
+		return -EINVAL;
+	mutex_lock(&vusb->lock);
+	if (!vusb->validated || vusb->failed) {
+		ret = -EIO;
+		goto out;
+	}
+	ret = ares_vusb_read_locked(vusb, MT6359P_RG_VCN13_VOSEL_ADDR, &voltage);
+	if (ret)
+		goto out;
+	if (((voltage >> MT6359_RG_VCN13_VOSEL_SHIFT) &
+	     MT6359_RG_VCN13_VOSEL_MASK) == selector)
+		goto out;
+	ret = ares_vusb_read_locked(vusb, MT6359P_LDO_VCN13_MON, &enabled);
+	if (ret)
+		goto out;
+	if (enabled & ARES_VCN_ENABLE) {
+		ret = -EBUSY;
+		goto out;
+	}
+	ret = ares_vcn_update_locked(vusb, MT6359P_RG_VCN13_VOSEL_ADDR,
+			MT6359_RG_VCN13_VOSEL_MASK << MT6359_RG_VCN13_VOSEL_SHIFT,
+			selector << MT6359_RG_VCN13_VOSEL_SHIFT);
+out:
+	mutex_unlock(&vusb->lock);
+	return ret;
+}
+
+static const struct regulator_ops ares_vcn_ops = {
+	.enable = ares_vcn_enable,
+	.disable = ares_vcn_disable,
+	.is_enabled = ares_vcn_is_enabled,
+	.get_voltage_sel = ares_vcn_get_voltage_sel,
+	.set_voltage_sel = ares_vcn_set_voltage_sel,
+	.list_voltage = regulator_list_voltage_table,
+	.map_voltage = regulator_map_voltage_iterate,
+};
+
+static const unsigned int ares_vcn18_voltages[] = { 1800000 };
+static const unsigned int ares_vcn13_voltages[] = { 900000, 1000000, 0, 1200000, 1300000 };
+
+static const struct regulator_desc ares_vcn_descs[] = {
+	{
+		.name = "ares-vcn18", .id = 0,
+		.ops = &ares_vcn_ops, .type = REGULATOR_VOLTAGE, .owner = THIS_MODULE,
+		.n_voltages = ARRAY_SIZE(ares_vcn18_voltages),
+		.volt_table = ares_vcn18_voltages, .enable_time = 240,
+	},
+	{
+		.name = "ares-vcn13", .id = 1,
+		.ops = &ares_vcn_ops, .type = REGULATOR_VOLTAGE, .owner = THIS_MODULE,
+		.n_voltages = ARRAY_SIZE(ares_vcn13_voltages),
+		.volt_table = ares_vcn13_voltages, .enable_time = 240,
+	},
+};
+
+static ssize_t conn_pmic_show(struct device *dev, struct device_attribute *attr,
+			     char *buf)
+{
+	struct ares_vusb *vusb = dev_get_drvdata(dev);
+	static const u32 registers[] = {
+		ARES_VS2_VOSEL, MT6359P_LDO_VCN18_CON0, MT6359P_LDO_VCN18_MON,
+		ARES_VCN18_OP_EN, ARES_VCN18_OP_CFG, MT6359P_LDO_VCN13_CON0,
+		MT6359P_LDO_VCN13_MON, ARES_VCN13_OP_EN, ARES_VCN13_OP_CFG,
+		MT6359P_RG_VCN13_VOSEL_ADDR,
+		MT6359_BUCK_VS2_CON0, MT6359_BUCK_VS2_DBG0, MT6359_BUCK_VS2_DBG1,
+		ARES_VS2_VOTER, ARES_VS2_VOTER_CFG, ARES_VS2_SLEEP,
+	};
+	u16 values[ARRAY_SIZE(registers)];
+	int i, ret = 0;
+
+	mutex_lock(&vusb->lock);
+	if (!vusb->validated || vusb->failed) {
+		ret = -EIO;
+		goto out;
+	}
+	for (i = 0; i < ARRAY_SIZE(registers); i++) {
+		ret = ares_vusb_read_locked(vusb, registers[i], &values[i]);
+		if (ret)
+			goto out;
+	}
+out:
+	mutex_unlock(&vusb->lock);
+	if (ret)
+		return ret;
+	return sysfs_emit(buf,
+		"vs2_vosel=0x%04x vcn18_ctl=0x%04x vcn18_mon=0x%04x vcn18_op_en=0x%04x vcn18_op_cfg=0x%04x vcn13_ctl=0x%04x vcn13_mon=0x%04x vcn13_op_en=0x%04x vcn13_op_cfg=0x%04x vcn13_vosel=0x%04x vs2_ctl=0x%04x vs2_da=0x%04x vs2_status=0x%04x vs2_voter=0x%04x vs2_voter_cfg=0x%04x vs2_sleep=0x%04x\n",
+		values[0], values[1], values[2], values[3], values[4],
+		values[5], values[6], values[7], values[8], values[9],
+		values[10], values[11], values[12], values[13], values[14], values[15]);
+}
+static DEVICE_ATTR_RO(conn_pmic);
+
+static ssize_t radio_pmic_state_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct ares_vusb *vusb = dev_get_drvdata(dev);
+	struct ares_radio_state *s = &vusb->radio;
+	ssize_t ret;
+
+	mutex_lock(&vusb->lock);
+	ret = sysfs_emit(buf,
+		"bt_active=%u bt_fault=%u bt_orphan=%u md_active=%u md_fault=%u md_orphan=%u md_snapshot=%u md_selectors=%02x,%02x,%02x md_vpu=%02x bt_entry_lp=%04x,%04x bt_entry_voter=%04x bt_entry_sleep=%04x bt_entry_vocal=%04x bt_entry_vcn33=%04x,%04x,%04x,%04x transport_fault=%u wifi_active=%u wifi_fault=%u wifi_orphan=%u\n",
+		s->active[0], s->fault[0], s->orphaned[0],
+		s->active[1], s->fault[1], s->orphaned[1], s->md_snapshot_valid,
+		s->md_selectors[0], s->md_selectors[1], s->md_selectors[2], s->md_vpu,
+		s->bt_saved[0], s->bt_saved[1], s->bt_saved[2], s->bt_saved[3],
+		s->bt_saved[4], s->bt_saved[5], s->bt_saved[6], s->bt_saved[7],
+		s->bt_saved[8], vusb->failed,
+		s->active[ARES_PMIC_WIFI], s->fault[ARES_PMIC_WIFI],
+		s->orphaned[ARES_PMIC_WIFI]);
+	mutex_unlock(&vusb->lock);
+	return ret;
+}
+static DEVICE_ATTR_RO(radio_pmic_state);
+
+static ssize_t wifi_pmic_show(struct device *dev,
+			     struct device_attribute *attr, char *buf)
+{
+	struct ares_vusb *vusb = dev_get_drvdata(dev);
+	static const u16 registers[] = {
+		0x1be2, 0x1be6, 0x1bf4, 0x1be8, 0x1bee, 0x1f98,
+		0x1c08, 0x1c0c, 0x1c1a, 0x1c0e, 0x1c14, 0x1f9c,
+	};
+	u16 value[ARRAY_SIZE(registers)];
+	unsigned int i;
+	int ret = 0;
+
+	if (!of_property_read_bool(dev->of_node, "xiaomi,wifi-pmic-api"))
+		return -EOPNOTSUPP;
+	mutex_lock(&vusb->lock);
+	if (!vusb->validated || vusb->failed) {
+		ret = -EIO;
+		goto out;
+	}
+	for (i = 0; i < ARRAY_SIZE(registers); i++) {
+		ret = ares_vusb_read_locked(vusb, registers[i], &value[i]);
+		if (ret)
+			goto out;
+	}
+out:
+	mutex_unlock(&vusb->lock);
+	if (ret)
+		return ret;
+	return sysfs_emit(buf,
+		"vcn33_1_ctl=%04x vcn33_1_mon=%04x vcn33_1_multi_sw=%04x "
+		"vcn33_1_op_en=%04x vcn33_1_op_cfg=%04x vcn33_1_voltage=%04x "
+		"vcn33_2_ctl=%04x vcn33_2_mon=%04x vcn33_2_multi_sw=%04x "
+		"vcn33_2_op_en=%04x vcn33_2_op_cfg=%04x vcn33_2_voltage=%04x\n",
+		value[0], value[1], value[2], value[3], value[4], value[5],
+		value[6], value[7], value[8], value[9], value[10], value[11]);
+}
+static DEVICE_ATTR_RO(wifi_pmic);
+
+#include "ares-rf-observer.h"
+
+static struct attribute *ares_vcn_attrs[] = {
+	&dev_attr_conn_pmic.attr,
+	&dev_attr_radio_pmic_state.attr,
+	&dev_attr_wifi_pmic.attr,
+	&dev_attr_rf_pmic.attr,
+	&dev_attr_rf_clock.attr,
+	NULL,
+};
+
+static const struct attribute_group ares_vcn_group = {
+	.attrs = ares_vcn_attrs,
+};
+
+static int ares_vcn_register(struct ares_vusb *vusb)
+{
+	static const char * const nodes[] = { "vcn18", "vcn13" };
+	struct regulator_config config = { .dev = vusb->dev, .driver_data = vusb };
+	struct regulator_dev *rdev;
+	struct device_node *node;
+	int i;
+
+	if (!of_property_read_bool(vusb->dev->of_node, "xiaomi,conn-rc-mode"))
+		return 0;
+	for (i = 0; i < ARRAY_SIZE(nodes); i++) {
+		node = of_get_child_by_name(vusb->dev->of_node, nodes[i]);
+		if (!node)
+			continue;
+		config.of_node = node;
+		config.init_data = of_get_regulator_init_data(vusb->dev, node,
+							    &ares_vcn_descs[i]);
+		if (!config.init_data) {
+			of_node_put(node);
+			return -EINVAL;
+		}
+		rdev = devm_regulator_register(vusb->dev, &ares_vcn_descs[i], &config);
+		of_node_put(node);
+		if (IS_ERR(rdev))
+			return PTR_ERR(rdev);
+	}
+	return devm_device_add_group(vusb->dev, &ares_vcn_group);
+}
+
 static int ares_vusb_validate_locked(struct platform_device *pdev,
 					 struct ares_vusb *vusb)
 {
@@ -587,6 +1174,18 @@ static int ares_vusb_probe(struct platform_device *pdev)
 
 registered:
 	platform_set_drvdata(pdev, vusb);
+	if (of_property_read_bool(pdev->dev.of_node, "xiaomi,audio-pmic-regmap")) {
+		struct regmap *audio;
+
+		audio = devm_regmap_init(&pdev->dev, &ares_audio_bus, vusb,
+					 &ares_audio_regmap_config);
+		if (IS_ERR(audio))
+			dev_err(&pdev->dev, "audio PMIF regmap unavailable: %ld\n",
+				PTR_ERR(audio));
+	}
+	ret = ares_vcn_register(vusb);
+	if (ret)
+		dev_err(&pdev->dev, "VCN registration failed: %d; existing regulators retained\n", ret);
 	if (of_property_read_bool(pdev->dev.of_node, "xiaomi,power-key")) {
 		ret = ares_power_key_register(vusb);
 		if (ret)
@@ -607,6 +1206,7 @@ static struct platform_driver ares_vusb_driver = {
 	.probe = ares_vusb_probe,
 	.driver = {
 		.name = "ares-mt6893-vusb-fw",
+		.suppress_bind_attrs = true,
 		.of_match_table = ares_vusb_of_match,
 	},
 };

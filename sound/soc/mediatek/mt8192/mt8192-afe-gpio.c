@@ -7,6 +7,7 @@
 //
 
 #include <linux/pinctrl/consumer.h>
+#include <linux/of.h>
 
 #include "mt8192-afe-common.h"
 #include "mt8192-afe-gpio.h"
@@ -129,6 +130,14 @@ static int mt8192_afe_gpio_select(struct device *dev,
 
 int mt8192_afe_gpio_init(struct device *dev)
 {
+	static const unsigned int ares_states[] = {
+		MT8192_AFE_GPIO_CLK_MOSI_ON, MT8192_AFE_GPIO_CLK_MOSI_OFF,
+		MT8192_AFE_GPIO_DAT_MOSI_ON, MT8192_AFE_GPIO_DAT_MOSI_OFF,
+		MT8192_AFE_GPIO_DAT_MISO_ON, MT8192_AFE_GPIO_DAT_MISO_OFF,
+		MT8192_AFE_GPIO_DAT_MOSI_CH34_ON, MT8192_AFE_GPIO_DAT_MOSI_CH34_OFF,
+		MT8192_AFE_GPIO_DAT_MISO_CH34_ON, MT8192_AFE_GPIO_DAT_MISO_CH34_OFF,
+	};
+	bool ares = of_device_is_compatible(dev->of_node, "mediatek,mt6893-audio");
 	int i, ret;
 
 	aud_pinctrl = devm_pinctrl_get(dev);
@@ -140,6 +149,7 @@ int mt8192_afe_gpio_init(struct device *dev)
 	}
 
 	for (i = 0; i < ARRAY_SIZE(aud_gpios); i++) {
+		aud_gpios[i].gpio_prepare = false;
 		aud_gpios[i].gpioctrl = pinctrl_lookup_state(aud_pinctrl,
 							     aud_gpios[i].name);
 		if (IS_ERR(aud_gpios[i].gpioctrl)) {
@@ -151,7 +161,21 @@ int mt8192_afe_gpio_init(struct device *dev)
 		}
 	}
 
-	mt8192_afe_gpio_select(dev, MT8192_AFE_GPIO_CLK_MOSI_ON);
+	if (ares) {
+		for (i = 0; i < ARRAY_SIZE(ares_states); i++)
+			if (!aud_gpios[ares_states[i]].gpio_prepare)
+				return PTR_ERR(aud_gpios[ares_states[i]].gpioctrl);
+
+		for (i = 1; i < ARRAY_SIZE(ares_states); i += 2) {
+			ret = mt8192_afe_gpio_select(dev, ares_states[i]);
+			if (ret)
+				return ret;
+		}
+	}
+
+	ret = mt8192_afe_gpio_select(dev, MT8192_AFE_GPIO_CLK_MOSI_ON);
+	if (ares && ret)
+		return ret;
 
 	/* gpio status init */
 	mt8192_afe_gpio_request(dev, false, MT8192_DAI_ADDA, 0);
@@ -208,19 +232,21 @@ static int mt8192_afe_gpio_adda_ch34_ul(struct device *dev, bool enable)
 int mt8192_afe_gpio_request(struct device *dev, bool enable,
 			    int dai, int uplink)
 {
+	int ret = 0;
+
 	mutex_lock(&gpio_request_mutex);
 	switch (dai) {
 	case MT8192_DAI_ADDA:
 		if (uplink)
-			mt8192_afe_gpio_adda_ul(dev, enable);
+			ret = mt8192_afe_gpio_adda_ul(dev, enable);
 		else
-			mt8192_afe_gpio_adda_dl(dev, enable);
+			ret = mt8192_afe_gpio_adda_dl(dev, enable);
 		break;
 	case MT8192_DAI_ADDA_CH34:
 		if (uplink)
-			mt8192_afe_gpio_adda_ch34_ul(dev, enable);
+			ret = mt8192_afe_gpio_adda_ch34_ul(dev, enable);
 		else
-			mt8192_afe_gpio_adda_ch34_dl(dev, enable);
+			ret = mt8192_afe_gpio_adda_ch34_dl(dev, enable);
 		break;
 	case MT8192_DAI_I2S_0:
 		if (enable)

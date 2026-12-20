@@ -2640,7 +2640,9 @@ restore_flag:
 
 static int f2fs_enable_checkpoint(struct f2fs_sb_info *sbi)
 {
-	unsigned int nr_pages = get_pages(sbi, F2FS_DIRTY_DATA) / 16;
+	/* A tiny dirty set must still request real writeback. */
+	unsigned int nr_pages = max_t(unsigned int,
+				get_pages(sbi, F2FS_DIRTY_DATA) / 16, 1);
 	long long start, writeback, end;
 	int ret;
 

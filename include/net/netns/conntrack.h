@@ -75,9 +75,6 @@ struct nf_ip_net {
 #ifdef CONFIG_NF_CT_PROTO_SCTP
 	struct nf_sctp_net	sctp;
 #endif
-#ifdef CONFIG_NF_CT_PROTO_GRE
-	struct nf_gre_net	gre;
-#endif
 };
 
 struct netns_ct {

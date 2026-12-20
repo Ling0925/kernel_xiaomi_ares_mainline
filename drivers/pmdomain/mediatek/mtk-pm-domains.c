@@ -12,9 +12,11 @@
 #include <linux/of_clk.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
+#include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/soc/mediatek/infracfg.h>
+#include <linux/soc/mediatek/mt6893-md1.h>
 
 #include "mt6735-pm-domains.h"
 #include "mt6795-pm-domains.h"
@@ -54,6 +56,10 @@ struct scpsys_domain {
 	int num_subsys_clks;
 	struct clk_bulk_data *subsys_clks;
 	struct regulator *supply;
+	bool md1_fault;
+	bool md1_inherited_on;
+	bool md1_handoff_ready;
+	struct mutex md1_lock;
 };
 
 struct scpsys {
@@ -166,13 +172,16 @@ static int scpsys_bus_protect_clear(struct scpsys_domain *pd,
 	u32 sta_mask = bpd->bus_prot_sta_mask;
 	u32 expected_ack;
 	u32 val;
+	int ret;
 
 	expected_ack = (bpd->bus_prot_sta_block == BUS_PROT_BLOCK_INFRA_NAO ? sta_mask : 0);
 
 	if (bpd->flags & BUS_PROT_REG_UPDATE)
-		regmap_clear_bits(regmap, bpd->bus_prot_clr, bpd->bus_prot_set_clr_mask);
+		ret = regmap_clear_bits(regmap, bpd->bus_prot_clr, bpd->bus_prot_set_clr_mask);
 	else
-		regmap_write(regmap, bpd->bus_prot_clr, bpd->bus_prot_set_clr_mask);
+		ret = regmap_write(regmap, bpd->bus_prot_clr, bpd->bus_prot_set_clr_mask);
+	if (ret)
+		return ret;
 
 	if (bpd->flags & BUS_PROT_IGNORE_CLR_ACK)
 		return 0;
@@ -189,11 +198,14 @@ static int scpsys_bus_protect_set(struct scpsys_domain *pd,
 	struct regmap *regmap = scpsys_bus_protect_get_regmap(pd, bpd);
 	u32 sta_mask = bpd->bus_prot_sta_mask;
 	u32 val;
+	int ret;
 
 	if (bpd->flags & BUS_PROT_REG_UPDATE)
-		regmap_set_bits(regmap, bpd->bus_prot_set, bpd->bus_prot_set_clr_mask);
+		ret = regmap_set_bits(regmap, bpd->bus_prot_set, bpd->bus_prot_set_clr_mask);
 	else
-		regmap_write(regmap, bpd->bus_prot_set, bpd->bus_prot_set_clr_mask);
+		ret = regmap_write(regmap, bpd->bus_prot_set, bpd->bus_prot_set_clr_mask);
+	if (ret)
+		return ret;
 
 	return regmap_read_poll_timeout(sta_regmap, bpd->bus_prot_sta,
 					val, (val & sta_mask) == sta_mask,
@@ -393,11 +405,20 @@ static void scpsys_modem_pwrseq_off(struct scpsys_domain *pd)
 		regmap_clear_bits(scpsys->base, pd->data->ctl_offs, PWR_RST_B_BIT);
 }
 
+#include "mt6893-md1-sequence.h"
+
 static int scpsys_power_on(struct generic_pm_domain *genpd)
 {
 	struct scpsys_domain *pd = container_of(genpd, struct scpsys_domain, genpd);
 	struct scpsys *scpsys = pd->scpsys;
 	int ret;
+
+	if (MTK_SCPD_CAPS(pd, MTK_SCPD_MT6893_MD1)) {
+		mutex_lock(&pd->md1_lock);
+		ret = scpsys_mt6893_md1_power(pd, true);
+		mutex_unlock(&pd->md1_lock);
+		return ret;
+	}
 
 	ret = scpsys_regulator_enable(pd->supply);
 	if (ret)
@@ -470,6 +491,13 @@ static int scpsys_power_off(struct generic_pm_domain *genpd)
 	bool tmp;
 	int ret;
 
+	if (MTK_SCPD_CAPS(pd, MTK_SCPD_MT6893_MD1)) {
+		mutex_lock(&pd->md1_lock);
+		ret = scpsys_mt6893_md1_power(pd, false);
+		mutex_unlock(&pd->md1_lock);
+		return ret;
+	}
+
 	ret = scpsys_bus_protect_enable(pd);
 	if (ret < 0)
 		return ret;
@@ -502,6 +530,96 @@ static int scpsys_power_off(struct generic_pm_domain *genpd)
 	return 0;
 }
 
+static struct scpsys_domain *mt6893_md1_domain(struct device *dev)
+{
+	struct generic_pm_domain *genpd;
+	struct scpsys_domain *pd;
+	struct device *domain_dev;
+
+	if (!dev || !dev->pm_domain || !dev->power.subsys_data ||
+	    !dev->power.subsys_data->domain_data)
+		return ERR_PTR(-ENODEV);
+	domain_dev = dev_to_genpd_dev(dev);
+	if (IS_ERR(domain_dev))
+		return ERR_CAST(domain_dev);
+	genpd = container_of(domain_dev, struct generic_pm_domain, dev);
+	if (genpd->power_on != scpsys_power_on)
+		return ERR_PTR(-EINVAL);
+	pd = to_scpsys_domain(genpd);
+	if (!MTK_SCPD_CAPS(pd, MTK_SCPD_MT6893_MD1))
+		return ERR_PTR(-EINVAL);
+	return pd;
+}
+
+int mtk_mt6893_md1_allow_poweroff(struct device *dev)
+{
+	struct scpsys_domain *pd = mt6893_md1_domain(dev);
+	int ret;
+
+	if (IS_ERR(pd))
+		return PTR_ERR(pd);
+	if (!pm_runtime_enabled(dev) || !pm_runtime_active(dev) ||
+	    atomic_read(&dev->power.usage_count) <= 0)
+		return -EBUSY;
+	mutex_lock(&pd->md1_lock);
+	ret = scpsys_mt6893_md1_allow_off(pd);
+	mutex_unlock(&pd->md1_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mtk_mt6893_md1_allow_poweroff);
+
+int mtk_mt6893_md1_check_off(struct device *dev)
+{
+	struct scpsys_domain *pd = mt6893_md1_domain(dev);
+	int ret;
+
+	if (IS_ERR(pd))
+		return PTR_ERR(pd);
+	mutex_lock(&pd->md1_lock);
+	ret = scpsys_mt6893_md1_check_off(pd);
+	mutex_unlock(&pd->md1_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mtk_mt6893_md1_check_off);
+
+static int mt6893_md1_sources(struct device *dev, bool enable)
+{
+	struct scpsys_domain *pd = mt6893_md1_domain(dev);
+	struct regmap *infra;
+	int ret;
+
+	if (IS_ERR(pd))
+		return PTR_ERR(pd);
+	infra = scpsys_bus_protect_get_regmap(pd, &pd->data->bp_cfg[0]);
+	mutex_lock(&pd->md1_lock);
+	ret = scpsys_mt6893_md1_sources(pd, infra, enable);
+	mutex_unlock(&pd->md1_lock);
+	return ret;
+}
+
+int mtk_mt6893_md1_source_prepare(struct device *dev)
+{
+	return mt6893_md1_sources(dev, true);
+}
+EXPORT_SYMBOL_GPL(mtk_mt6893_md1_source_prepare);
+
+int mtk_mt6893_md1_source_release(struct device *dev)
+{
+	return mt6893_md1_sources(dev, false);
+}
+EXPORT_SYMBOL_GPL(mtk_mt6893_md1_source_release);
+
+static int mt6893_md1_attach(struct generic_pm_domain *genpd, struct device *dev)
+{
+	struct scpsys_domain *pd = to_scpsys_domain(genpd);
+	int ret;
+
+	mutex_lock(&pd->md1_lock);
+	ret = scpsys_mt6893_md1_attach_allowed(pd);
+	mutex_unlock(&pd->md1_lock);
+	return ret;
+}
+
 static struct
 generic_pm_domain *scpsys_add_one_domain(struct scpsys *scpsys, struct device_node *node)
 {
@@ -512,6 +630,7 @@ generic_pm_domain *scpsys_add_one_domain(struct scpsys *scpsys, struct device_no
 	int i, ret, num_clks;
 	struct clk *clk;
 	int clk_ind = 0;
+	bool is_off = false;
 	u32 id;
 
 	ret = of_property_read_u32(node, "reg", &id);
@@ -538,6 +657,7 @@ generic_pm_domain *scpsys_add_one_domain(struct scpsys *scpsys, struct device_no
 
 	pd->data = domain_data;
 	pd->scpsys = scpsys;
+	mutex_init(&pd->md1_lock);
 
 	if (MTK_SCPD_CAPS(pd, MTK_SCPD_DOMAIN_SUPPLY)) {
 		pd->supply = devm_of_regulator_get_optional(scpsys->dev, node, "domain");
@@ -602,7 +722,20 @@ generic_pm_domain *scpsys_add_one_domain(struct scpsys *scpsys, struct device_no
 	 * software.  The unused domains will be switched off during
 	 * late_init time.
 	 */
-	if (MTK_SCPD_CAPS(pd, MTK_SCPD_KEEP_DEFAULT_OFF)) {
+	if (MTK_SCPD_CAPS(pd, MTK_SCPD_MT6893_MD1)) {
+		ret = scpsys_mt6893_md1_initialize(pd, &is_off);
+		if (ret)
+			dev_err(scpsys->dev,
+				"%pOF: MD1 inherited state unavailable (%d); domain isolated, other domains retained\n",
+				node, ret);
+	} else if (scpsys->soc_data == &mt6893_scpsys_data &&
+		   id == MT6893_POWER_DOMAIN_AUDIO &&
+		   of_machine_is_compatible("mediatek,MT6893") &&
+		   of_property_read_bool(node, "xiaomi,defer-audio-power-on")) {
+		/* An optional AUDIO probe must not hold back MD1 or MFG. */
+		is_off = !scpsys_domain_is_on(pd);
+	} else if (MTK_SCPD_CAPS(pd, MTK_SCPD_KEEP_DEFAULT_OFF)) {
+		is_off = true;
 		if (scpsys_domain_is_on(pd))
 			dev_warn(scpsys->dev,
 				 "%pOF: A default off power domain has been ON\n", node);
@@ -631,14 +764,15 @@ generic_pm_domain *scpsys_add_one_domain(struct scpsys *scpsys, struct device_no
 
 	pd->genpd.power_off = scpsys_power_off;
 	pd->genpd.power_on = scpsys_power_on;
+	if (MTK_SCPD_CAPS(pd, MTK_SCPD_MT6893_MD1))
+		pd->genpd.attach_dev = mt6893_md1_attach;
 
 	if (MTK_SCPD_CAPS(pd, MTK_SCPD_ACTIVE_WAKEUP))
 		pd->genpd.flags |= GENPD_FLAG_ACTIVE_WAKEUP;
 
-	if (MTK_SCPD_CAPS(pd, MTK_SCPD_KEEP_DEFAULT_OFF))
-		pm_genpd_init(&pd->genpd, NULL, true);
-	else
-		pm_genpd_init(&pd->genpd, NULL, false);
+	ret = pm_genpd_init(&pd->genpd, NULL, is_off);
+	if (ret)
+		goto err_put_subsys_clocks;
 
 	scpsys->domains[id] = &pd->genpd;
 
@@ -718,7 +852,7 @@ static void scpsys_remove_one_domain(struct scpsys_domain *pd)
 		dev_err(pd->scpsys->dev,
 			"failed to remove domain '%s' : %d - state may be inconsistent\n",
 			pd->genpd.name, ret);
-	if (scpsys_domain_is_on(pd))
+	if (!MTK_SCPD_CAPS(pd, MTK_SCPD_MT6893_MD1) && scpsys_domain_is_on(pd))
 		scpsys_power_off(&pd->genpd);
 
 	clk_bulk_put(pd->num_clks, pd->clks);

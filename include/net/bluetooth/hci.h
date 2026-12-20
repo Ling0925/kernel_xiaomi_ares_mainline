@@ -378,6 +378,12 @@ enum {
 	 */
 	HCI_QUIRK_BROKEN_READ_PAGE_SCAN_TYPE,
 
+	/* Skip the broken V2 query; retain the supported V1 fallback. */
+	HCI_QUIRK_BROKEN_READ_LOCAL_CODECS_V2,
+
+	/* Skip only the train-parameter query, not extended feature page 2. */
+	HCI_QUIRK_BROKEN_READ_SYNC_TRAIN_PARAMS,
+
 	__HCI_NUM_QUIRKS,
 };
 

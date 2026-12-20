@@ -1509,7 +1509,7 @@ static void optee_smc_remove(struct platform_device *pdev)
 	 * reference counters and also avoid wild pointers in secure world
 	 * into the old shared memory range.
 	 */
-	if (!optee->rpc_param_count)
+	if (!optee->rpc_param_count && !optee->legacy_mitee)
 		optee_disable_shm_cache(optee);
 
 	optee_smc_notif_uninit_irq(optee);
@@ -1533,7 +1533,7 @@ static void optee_shutdown(struct platform_device *pdev)
 {
 	struct optee *optee = platform_get_drvdata(pdev);
 
-	if (!optee->rpc_param_count)
+	if (!optee->rpc_param_count && !optee->legacy_mitee)
 		optee_disable_shm_cache(optee);
 }
 
@@ -1752,7 +1752,16 @@ static int optee_probe(struct platform_device *pdev)
 		return -EINVAL;
 	}
 
-	thread_count = optee_msg_get_thread_count(invoke_fn);
+	/*
+	 * Legacy Ares MiTEE cannot report its thread count. Limit pending
+	 * transactions with the standard call queue, including across RPC.
+	 */
+	if (device_is_compatible(&pdev->dev, "xiaomi,ares-mitee")) {
+		thread_count = 1;
+		dev_info(&pdev->dev, "Ares MiTEE call queue: one in-flight transaction\n");
+	} else {
+		thread_count = optee_msg_get_thread_count(invoke_fn);
+	}
 	if (!optee_msg_exchange_capabilities(invoke_fn, &sec_caps,
 					     &max_notif_value,
 					     &rpc_param_count)) {
@@ -1819,6 +1828,7 @@ static int optee_probe(struct platform_device *pdev)
 	optee->smc.invoke_fn = invoke_fn;
 	optee->smc.sec_caps = sec_caps;
 	optee->rpc_param_count = rpc_param_count;
+	optee->legacy_mitee = device_is_compatible(&pdev->dev, "xiaomi,ares-mitee");
 
 	if (IS_REACHABLE(CONFIG_RPMB) &&
 	    (sec_caps & OPTEE_SMC_SEC_CAP_RPMB_PROBE))
@@ -1885,7 +1895,7 @@ static int optee_probe(struct platform_device *pdev)
 		pr_info("Asynchronous notifications enabled\n");
 	}
 
-	if (optee_protmem_pool_init(optee))
+	if (!optee->legacy_mitee && optee_protmem_pool_init(optee))
 		pr_info("Protected memory service not available\n");
 
 	/*
@@ -1895,19 +1905,20 @@ static int optee_probe(struct platform_device *pdev)
 	 * kexec booting from an older kernel that did not properly cleanup the
 	 * shm cache.
 	 */
-	optee_disable_unmapped_shm_cache(optee);
+	if (!optee->legacy_mitee)
+		optee_disable_unmapped_shm_cache(optee);
 
 	/*
 	 * Only enable the shm cache in case we're not able to pass the RPC
 	 * arg struct right after the normal arg struct.
 	 */
-	if (!optee->rpc_param_count)
+	if (!optee->rpc_param_count && !optee->legacy_mitee)
 		optee_enable_shm_cache(optee);
 
 	if (optee->smc.sec_caps & OPTEE_SMC_SEC_CAP_DYNAMIC_SHM)
 		pr_info("dynamic shared memory is enabled\n");
 
-	rc = optee_enumerate_devices(PTA_CMD_GET_DEVICES);
+	rc = optee->legacy_mitee ? 0 : optee_enumerate_devices(PTA_CMD_GET_DEVICES);
 	if (rc)
 		goto err_disable_shm_cache;
 
@@ -1919,7 +1930,7 @@ static int optee_probe(struct platform_device *pdev)
 	return 0;
 
 err_disable_shm_cache:
-	if (!optee->rpc_param_count)
+	if (!optee->rpc_param_count && !optee->legacy_mitee)
 		optee_disable_shm_cache(optee);
 	optee_smc_notif_uninit_irq(optee);
 	optee_unregister_devices();

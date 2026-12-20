@@ -87,6 +87,10 @@ static const struct mtk_pll_data plls[] = {
 static const struct mtk_pll_data ares_mfg_plls[] = {
 	PLL(0, "mfgpll", 0x268, 0x274, 0,
 	    0, BIT(0), 22, 0x26c, 0, 0, 0, 0x26c),
+	PLL(1, "apll1", 0x318, 0x328, 0,
+	    0, BIT(0), 32, 0x31c, 0x040, 0x00c, 0, 0x320),
+	PLL(2, "apll2", 0x32c, 0x33c, 0,
+	    0, BIT(0), 32, 0x330, 0x044, 0x00c, 5, 0x334),
 };
 
 struct mt6893_pll_desc {

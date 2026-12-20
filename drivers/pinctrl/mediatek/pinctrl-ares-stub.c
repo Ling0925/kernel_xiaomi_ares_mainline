@@ -27,6 +27,8 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pinctrl/pinctrl.h>
+#include <linux/pinctrl/machine.h>
+#include <linux/pinctrl/pinmux.h>
 #include <linux/slab.h>
 
 #include "mtk-eint.h"
@@ -123,15 +125,46 @@ static int ares_gpio_set(struct gpio_chip *gc, unsigned int offset, int value)
 	return 0;
 }
 
+/*
+ * These are the only real mux groups on the retained-DT provider.
+ * Pin numbers and mode 1 come from Ares' stock aud_{clk,dat}_* states.
+ * Preserve boot firmware pad electrical settings and don't touch I2S.
+ */
+static const unsigned int mtkaif_clock[] = { 214, 215 };
+static const unsigned int mtkaif_out[] = { 216, 217 };
+static const unsigned int mtkaif_in[] = { 218, 219 };
+static const unsigned int mtkaif_out_34[] = { 196 };
+static const unsigned int mtkaif_in_34[] = { 199 };
+
+#define ARES_MUX_GROUP(n, p) { n, p, ARRAY_SIZE(p) }
+static const struct {
+	const char *name;
+	const unsigned int *pins;
+	unsigned int count;
+} mtkaif_groups[] = {
+	ARES_MUX_GROUP("mtkaif-clock", mtkaif_clock),
+	ARES_MUX_GROUP("mtkaif-out", mtkaif_out),
+	ARES_MUX_GROUP("mtkaif-in", mtkaif_in),
+	ARES_MUX_GROUP("mtkaif-out-ch34", mtkaif_out_34),
+	ARES_MUX_GROUP("mtkaif-in-ch34", mtkaif_in_34),
+};
+
+static const char * const mtkaif_group_names[] = {
+	"mtkaif-clock", "mtkaif-out", "mtkaif-in",
+	"mtkaif-out-ch34", "mtkaif-in-ch34",
+};
+
+static const char * const mtkaif_funcs[] = { "mtkaif-idle", "mtkaif-active" };
+
 static int ares_get_groups_count(struct pinctrl_dev *pctldev)
 {
-	return 0;
+	return ARRAY_SIZE(mtkaif_groups);
 }
 
 static const char *ares_get_group_name(struct pinctrl_dev *pctldev,
 				       unsigned int selector)
 {
-	return NULL;
+	return mtkaif_groups[selector].name;
 }
 
 static int ares_get_group_pins(struct pinctrl_dev *pctldev,
@@ -139,7 +172,9 @@ static int ares_get_group_pins(struct pinctrl_dev *pctldev,
 			       const unsigned int **pins,
 			       unsigned int *num_pins)
 {
-	return -ENOTSUPP;
+	*pins = mtkaif_groups[selector].pins;
+	*num_pins = mtkaif_groups[selector].count;
+	return 0;
 }
 
 static int ares_dt_node_to_map(struct pinctrl_dev *pctldev,
@@ -147,16 +182,94 @@ static int ares_dt_node_to_map(struct pinctrl_dev *pctldev,
 			       struct pinctrl_map **map,
 			       unsigned int *num_maps)
 {
+	const char *group, *function;
+	int ret;
+
 	*map = NULL;
 	*num_maps = 0;
+	/* All other retained vendor states keep the existing no-op behavior. */
+	if (!of_device_is_compatible(np_config, "xiaomi,ares-mtkaif-mux"))
+		return 0;
+
+	ret = of_property_read_string(np_config, "groups", &group);
+	if (ret)
+		return ret;
+	ret = of_property_read_string(np_config, "function", &function);
+	if (ret)
+		return ret;
+	if (match_string(mtkaif_group_names, ARRAY_SIZE(mtkaif_group_names), group) < 0 ||
+	    match_string(mtkaif_funcs, ARRAY_SIZE(mtkaif_funcs), function) < 0)
+		return -EINVAL;
+
+	*map = kzalloc(sizeof(**map), GFP_KERNEL);
+	if (!*map)
+		return -ENOMEM;
+	(*map)->type = PIN_MAP_TYPE_MUX_GROUP;
+	(*map)->data.mux.group = group;
+	(*map)->data.mux.function = function;
+	*num_maps = 1;
 	return 0;
 }
+
+static void ares_dt_free_map(struct pinctrl_dev *pctldev,
+			     struct pinctrl_map *map, unsigned int num_maps)
+{
+	kfree(map);
+}
+
+static int ares_get_functions_count(struct pinctrl_dev *pctldev)
+{
+	return ARRAY_SIZE(mtkaif_funcs);
+}
+
+static const char *ares_get_function_name(struct pinctrl_dev *pctldev,
+					  unsigned int selector)
+{
+	return mtkaif_funcs[selector];
+}
+
+static int ares_get_function_groups(struct pinctrl_dev *pctldev,
+				    unsigned int selector,
+				    const char * const **groups,
+				    unsigned int *num_groups)
+{
+	*groups = mtkaif_group_names;
+	*num_groups = ARRAY_SIZE(mtkaif_group_names);
+	return 0;
+}
+
+static int ares_set_mux(struct pinctrl_dev *pctldev, unsigned int selector,
+			unsigned int group)
+{
+	struct ares_pinctrl *priv = pinctrl_dev_get_drvdata(pctldev);
+	unsigned int i;
+
+	for (i = 0; i < mtkaif_groups[group].count; i++) {
+		unsigned int pin = mtkaif_groups[group].pins[i];
+
+		/* Match vendor input direction when returning to GPIO mode. */
+		if (!selector)
+			writel(BIT(pin % 32),
+			       ares_bank_reg(priv, GPIO_DIR, pin) + 8);
+		ares_gpio_set_mode(priv, pin, selector);
+	}
+	return 0;
+}
+
+static const struct pinmux_ops ares_pinmuxops = {
+	.get_functions_count = ares_get_functions_count,
+	.get_function_name = ares_get_function_name,
+	.get_function_groups = ares_get_function_groups,
+	.set_mux = ares_set_mux,
+	.strict = true,
+};
 
 static const struct pinctrl_ops ares_pctlops = {
 	.get_groups_count	= ares_get_groups_count,
 	.get_group_name		= ares_get_group_name,
 	.get_group_pins		= ares_get_group_pins,
 	.dt_node_to_map		= ares_dt_node_to_map,
+	.dt_free_map		= ares_dt_free_map,
 };
 
 static void ares_irq_noop(struct irq_data *data)
@@ -329,6 +442,7 @@ static int ares_pinctrl_probe(struct platform_device *pdev)
 	priv->desc.pins = priv->pins;
 	priv->desc.npins = ARES_NPINS;
 	priv->desc.pctlops = &ares_pctlops;
+	priv->desc.pmxops = &ares_pinmuxops;
 	priv->desc.owner = THIS_MODULE;
 
 	priv->pctl = devm_pinctrl_register(dev, &priv->desc, priv);

@@ -15,6 +15,10 @@
 #include <linux/of_reserved_mem.h>
 #include <linux/pm_runtime.h>
 #include <linux/reset.h>
+#include <linux/io.h>
+#include <linux/arm-smccc.h>
+
+#include "mt8192-afe-gpio.h"
 #include <sound/soc.h>
 
 #include "../common/mtk-afe-fe-dai.h"
@@ -2104,12 +2108,18 @@ static int mt8192_afe_runtime_resume(struct device *dev)
 		goto skip_regmap;
 
 	regcache_cache_only(afe->regmap, false);
-	regcache_sync(afe->regmap);
+	ret = regcache_sync(afe->regmap);
+	if (afe_priv->ares && ret) {
+		regcache_cache_only(afe->regmap, true);
+		mt8192_afe_disable_clock(afe);
+		return ret;
+	}
 
 	/* enable audio sys DCM for power saving */
 	regmap_update_bits(afe_priv->infracfg,
 			   PERI_BUS_DCM_CTRL, 0x1 << 29, 0x1 << 29);
-	regmap_update_bits(afe->regmap, AUDIO_TOP_CON0, 0x1 << 29, 0x1 << 29);
+	regmap_update_bits(afe_priv->ares ? afe_priv->audsys : afe->regmap,
+			   AUDIO_TOP_CON0, BIT(29), BIT(29));
 
 	/* force cpu use 8_24 format when writing 32bit data */
 	regmap_update_bits(afe->regmap, AFE_MEMIF_CON0,
@@ -2160,13 +2170,132 @@ static void mt8192_afe_release_reserved_mem(void *data)
 	of_reserved_mem_device_release(data);
 }
 
+/*
+ * Ares MD1 is wired to PCM 2. This front end keeps the digital speech
+ * route active without copying call samples through an application.
+ * The ADDA mixer gates still decide which direction is enabled.
+ */
+static const struct snd_soc_dapm_route ares_speech_routes[] = {
+	{ "ADDA_DL_CH1", "PCM_2_CAP_CH1", "Hostless Speech DL" },
+	{ "ADDA_DL_CH2", "PCM_2_CAP_CH1", "Hostless Speech DL" },
+	{ "PCM_2_PB_CH1", "ADDA_UL_CH1", "Hostless Speech DL" },
+	{ "Hostless Speech UL", NULL, "PCM 2 Capture" },
+	{ "Hostless Speech UL", NULL, "ADDA_UL_Mux" },
+};
+
+static int ares_speech_startup(struct snd_pcm_substream *substream,
+			       struct snd_soc_dai *dai)
+{
+	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
+
+	return snd_soc_set_runtime_hwparams(substream, afe->mtk_afe_hardware);
+}
+
+static const struct snd_soc_dai_ops ares_speech_ops = {
+	.startup = ares_speech_startup,
+};
+
+static struct snd_soc_dai_driver ares_speech_dai[] = {
+	{
+		.name = "Hostless Speech DAI",
+		.id = MT8192_DAI_ARES_SPEECH,
+		.playback = {
+			.stream_name = "Hostless Speech DL",
+			.channels_min = 1,
+			.channels_max = 2,
+			.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 |
+				 SNDRV_PCM_RATE_32000 | SNDRV_PCM_RATE_48000,
+			.formats = SNDRV_PCM_FMTBIT_S16_LE,
+		},
+		.capture = {
+			.stream_name = "Hostless Speech UL",
+			.channels_min = 1,
+			.channels_max = 2,
+			.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 |
+				 SNDRV_PCM_RATE_32000 | SNDRV_PCM_RATE_48000,
+			.formats = SNDRV_PCM_FMTBIT_S16_LE,
+		},
+		.ops = &ares_speech_ops,
+	},
+};
+
+static int ares_speech_register(struct mtk_base_afe *afe)
+{
+	struct mtk_base_afe_dai *dai;
+
+	dai = devm_kzalloc(afe->dev, sizeof(*dai), GFP_KERNEL);
+	if (!dai)
+		return -ENOMEM;
+
+	dai->dai_drivers = ares_speech_dai;
+	dai->num_dai_drivers = ARRAY_SIZE(ares_speech_dai);
+	dai->dapm_routes = ares_speech_routes;
+	dai->num_dapm_routes = ARRAY_SIZE(ares_speech_routes);
+	list_add_tail(&dai->list, &afe->sub_dais);
+
+	return 0;
+}
+
+static bool ares_afe_reg(struct device *dev, unsigned int reg)
+{
+	/* AUDSYS gates/DCM at 0..8 have a separate, uncached owner. */
+	return reg > AUDIO_TOP_CON2 && reg <= AFE_MAX_REGISTER;
+}
+
+static int ares_afe_init_regmap(struct mtk_base_afe *afe)
+{
+	struct mt8192_afe_private *priv = afe->platform_priv;
+	struct device *dev = afe->dev;
+	struct resource *res;
+	struct regmap_config cfg = mt8192_afe_regmap_config;
+	void __iomem *base;
+
+	priv->audsys = syscon_node_to_regmap(dev->parent->of_node);
+	if (IS_ERR(priv->audsys))
+		return PTR_ERR(priv->audsys);
+
+	res = platform_get_resource(to_platform_device(dev->parent), IORESOURCE_MEM, 0);
+	if (!res || res->start != 0x11210000 || resource_size(res) != 0x2000)
+		return -ENODEV;
+	base = devm_ioremap(dev, res->start, resource_size(res));
+	if (!base)
+		return -ENOMEM;
+
+	cfg.name = "mt6893-afe";
+	cfg.readable_reg = ares_afe_reg;
+	cfg.writeable_reg = ares_afe_reg;
+	/* The cache is initialized only after domain and clocks are live. */
+	cfg.cache_type = REGCACHE_NONE;
+	cfg.num_reg_defaults_raw = 0;
+	afe->regmap = devm_regmap_init_mmio(dev, base, &cfg);
+	return PTR_ERR_OR_ZERO(afe->regmap);
+}
+
+static snd_pcm_uframes_t ares_afe_pointer(struct snd_soc_component *component,
+					struct snd_pcm_substream *substream)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+
+	/* MD1 hostless traffic has no host DMA memif or PCM position. */
+	if (snd_soc_rtd_to_cpu(rtd, 0)->id == MT8192_DAI_ARES_SPEECH)
+		return 0;
+	return mtk_afe_pcm_pointer(component, substream);
+}
+
 static int mt8192_afe_pcm_dev_probe(struct platform_device *pdev)
 {
 	struct mtk_base_afe *afe;
 	struct mt8192_afe_private *afe_priv;
 	struct device *dev = &pdev->dev;
 	struct reset_control *rstc;
+	const struct snd_soc_component_driver *component = &mtk_afe_pcm_platform;
+	bool ares = of_device_is_compatible(dev->of_node, "mediatek,mt6893-audio");
 	int i, ret, irq_id;
+
+	if (ares && (!of_machine_is_compatible("mediatek,MT6893") ||
+		     !of_device_is_compatible(dev->parent->of_node, "mediatek,mt6893-audsys") ||
+		     !of_property_present(dev->of_node, "power-domains")))
+		return -ENODEV;
 
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(34));
 	if (ret)
@@ -2182,6 +2311,7 @@ static int mt8192_afe_pcm_dev_probe(struct platform_device *pdev)
 	if (!afe->platform_priv)
 		return -ENOMEM;
 	afe_priv = afe->platform_priv;
+	afe_priv->ares = ares;
 
 	afe->dev = dev;
 
@@ -2202,28 +2332,49 @@ static int mt8192_afe_pcm_dev_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	/* reset controller to reset audio regs before regmap cache */
-	rstc = devm_reset_control_get_exclusive(dev, "audiosys");
-	if (IS_ERR(rstc))
-		return dev_err_probe(dev, PTR_ERR(rstc), "could not get audiosys reset\n");
+	if (ares) {
+		struct arm_smccc_res res;
 
-	ret = reset_control_reset(rstc);
-	if (ret)
-		return dev_err_probe(dev, ret, "failed to trigger audio reset\n");
+		/*
+		 * Stock MT6885 AFE uses MediaTek's AUDIO_CONTROL/INIT on
+		 * the retained Ares firmware, not the MT8192 TOPRGU reset.
+		 */
+		arm_smccc_smc(0xc2000517, 0, 0, 0, 0, 0, 0, 0, &res);
+		if (res.a0)
+			return dev_err_probe(dev, -EIO,
+					     "AUDIO_CONTROL INIT rejected: %#lx\n", res.a0);
+
+		ret = mt8192_afe_gpio_init(dev);
+		if (ret)
+			return dev_err_probe(dev, ret, "MTKAIF pinctrl unavailable\n");
+	} else {
+		rstc = devm_reset_control_get_exclusive(dev, "audiosys");
+		if (IS_ERR(rstc))
+			return dev_err_probe(dev, PTR_ERR(rstc), "could not get audiosys reset\n");
+
+		ret = reset_control_reset(rstc);
+		if (ret)
+			return dev_err_probe(dev, ret, "failed to trigger audio reset\n");
+	}
 
 	ret = devm_pm_runtime_enable(dev);
 	if (ret)
 		return ret;
 
-	/* regmap init */
-	afe->regmap = syscon_node_to_regmap(dev->parent->of_node);
-	if (IS_ERR(afe->regmap))
-		return dev_err_probe(dev, PTR_ERR(afe->regmap),
-				     "could not get regmap from parent");
+	if (ares) {
+		ret = ares_afe_init_regmap(afe);
+		if (ret)
+			return dev_err_probe(dev, ret, "could not map MT6893 AFE\n");
+	} else {
+		afe->regmap = syscon_node_to_regmap(dev->parent->of_node);
+		if (IS_ERR(afe->regmap))
+			return dev_err_probe(dev, PTR_ERR(afe->regmap),
+					     "could not get regmap from parent");
 
-	ret = regmap_attach_dev(dev, afe->regmap, &mt8192_afe_regmap_config);
-	if (ret)
-		return dev_err_probe(dev, ret, "regmap_attach_dev fail\n");
+		ret = regmap_attach_dev(dev, afe->regmap, &mt8192_afe_regmap_config);
+		if (ret)
+			return dev_err_probe(dev, ret, "regmap_attach_dev fail\n");
+	}
 
 	/* enable clock for regcache get default value from hw */
 	afe_priv->pm_runtime_bypass_reg_ctl = true;
@@ -2233,7 +2384,16 @@ static int mt8192_afe_pcm_dev_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret, "failed to resume device\n");
 	}
 
-	ret = regmap_reinit_cache(afe->regmap, &mt8192_afe_regmap_config);
+	if (ares) {
+		struct regmap_config cfg = mt8192_afe_regmap_config;
+
+		cfg.readable_reg = ares_afe_reg;
+		cfg.writeable_reg = ares_afe_reg;
+		cfg.num_reg_defaults_raw = AFE_MAX_REGISTER / 4 + 1;
+		ret = regmap_reinit_cache(afe->regmap, &cfg);
+	} else {
+		ret = regmap_reinit_cache(afe->regmap, &mt8192_afe_regmap_config);
+	}
 	pm_runtime_put_sync(dev);
 	afe_priv->pm_runtime_bypass_reg_ctl = false;
 
@@ -2282,9 +2442,18 @@ static int mt8192_afe_pcm_dev_probe(struct platform_device *pdev)
 	INIT_LIST_HEAD(&afe->sub_dais);
 
 	for (i = 0; i < ARRAY_SIZE(dai_register_cbs); i++) {
+		if (ares && (dai_register_cbs[i] == mt8192_dai_i2s_register ||
+			     dai_register_cbs[i] == mt8192_dai_tdm_register))
+			continue;
 		ret = dai_register_cbs[i](afe);
 		if (ret)
 			return dev_err_probe(afe->dev, ret, "dai %d register fail", i);
+	}
+
+	if (ares) {
+		ret = ares_speech_register(afe);
+		if (ret)
+			return ret;
 	}
 
 	/* init dai_driver and component_driver */
@@ -2303,9 +2472,19 @@ static int mt8192_afe_pcm_dev_probe(struct platform_device *pdev)
 	afe->runtime_resume = mt8192_afe_runtime_resume;
 	afe->runtime_suspend = mt8192_afe_runtime_suspend;
 
+	if (ares) {
+		struct snd_soc_component_driver *drv;
+
+		drv = devm_kmemdup(dev, component, sizeof(*component), GFP_KERNEL);
+		if (!drv)
+			return -ENOMEM;
+		drv->pointer = ares_afe_pointer;
+		component = drv;
+	}
+
 	/* register platform */
 	ret = devm_snd_soc_register_component(dev,
-					      &mtk_afe_pcm_platform,
+					      component,
 					      afe->dai_drivers,
 					      afe->num_dai_drivers);
 	if (ret)
@@ -2322,12 +2501,14 @@ static void mt8192_afe_pcm_dev_remove(struct platform_device *pdev)
 	if (!pm_runtime_status_suspended(&pdev->dev))
 		mt8192_afe_runtime_suspend(&pdev->dev);
 
-	/* disable afe clock */
-	mt8192_afe_disable_clock(afe);
+	/* MT6893 clocks were balanced by runtime suspend. */
+	if (!((struct mt8192_afe_private *)afe->platform_priv)->ares)
+		mt8192_afe_disable_clock(afe);
 }
 
 static const struct of_device_id mt8192_afe_pcm_dt_match[] = {
 	{ .compatible = "mediatek,mt8192-audio", },
+	{ .compatible = "mediatek,mt6893-audio", },
 	{},
 };
 MODULE_DEVICE_TABLE(of, mt8192_afe_pcm_dt_match);

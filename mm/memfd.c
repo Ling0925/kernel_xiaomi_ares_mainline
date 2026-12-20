@@ -471,6 +471,9 @@ static struct file *alloc_file(const char *name, unsigned int flags)
 	}
 	if (IS_ERR(file))
 		return file;
+	/* ACK sets the marker after setup: shmem_get_inode masks setup flags. */
+	if (IS_ENABLED(CONFIG_ANDROID_MEMFD_ASHMEM_COMPAT) && !(flags & MFD_HUGETLB))
+		SHMEM_I(file_inode(file))->flags |= SHMEM_FL_MEMFD;
 	file->f_mode |= FMODE_LSEEK | FMODE_PREAD | FMODE_PWRITE;
 	file->f_flags |= O_LARGEFILE;
 

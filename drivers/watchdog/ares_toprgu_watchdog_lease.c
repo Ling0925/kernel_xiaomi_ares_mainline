@@ -17,17 +17,30 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/workqueue.h>
+#include <linux/timekeeping.h>
 
 #define ARES_TOPRGU_RESTART_OFFSET	0x08
 #define ARES_TOPRGU_RESTART_VALUE	0x1971
 #define ARES_TOPRGU_PING_PERIOD_SEC	10
 
 static void __iomem *ares_toprgu_lease_base;
+/* Zero preserves existing callers. Finite mode is selected only by trial boot. */
+static unsigned int timeout_seconds;
+static unsigned long lease_started, ping_count, last_ping_boottime;
+static unsigned int hardware_enabled, hardware_length;
+module_param(timeout_seconds, uint, 0400);
+MODULE_PARM_DESC(timeout_seconds, "Diagnostic heartbeat lease in boottime seconds; 0 is legacy unlimited");
+module_param(ping_count, ulong, 0400);
+module_param(last_ping_boottime, ulong, 0400);
+module_param(hardware_enabled, uint, 0400);
+module_param(hardware_length, uint, 0400);
 
 static void ares_toprgu_watchdog_lease_ping(void)
 {
 	iowrite32(ARES_TOPRGU_RESTART_VALUE,
 		  ares_toprgu_lease_base + ARES_TOPRGU_RESTART_OFFSET);
+	WRITE_ONCE(last_ping_boottime, ktime_get_boottime_seconds());
+	WRITE_ONCE(ping_count, READ_ONCE(ping_count) + 1);
 }
 
 static void ares_toprgu_lease_work(struct work_struct *work);
@@ -38,6 +51,11 @@ static DECLARE_DELAYED_WORK(ares_toprgu_lease_work_item,
 static void ares_toprgu_lease_work(struct work_struct *work)
 {
 	(void)work;
+	if (timeout_seconds &&
+	    ktime_get_boottime_seconds() - lease_started >= timeout_seconds) {
+		pr_warn("Ares TOPRGU diagnostic lease expired; stop heartbeat, hardware watchdog remains enabled\n");
+		return;
+	}
 	ares_toprgu_watchdog_lease_ping();
 	queue_delayed_work(system_highpri_wq, &ares_toprgu_lease_work_item,
 			   ARES_TOPRGU_PING_PERIOD_SEC * HZ);
@@ -60,7 +78,12 @@ static int __init ares_toprgu_watchdog_lease_init(void)
 		return -ENOMEM;
 	}
 
+	lease_started = ktime_get_boottime_seconds();
+	hardware_enabled = readl(ares_toprgu_lease_base) & 1;
+	hardware_length = readl(ares_toprgu_lease_base + 4);
 	ares_toprgu_watchdog_lease_ping();
+	pr_info("Ares TOPRGU lease: timeout=%u hardware_enabled=%u length=%#x\n",
+		timeout_seconds, hardware_enabled, hardware_length);
 	if (!queue_delayed_work(system_highpri_wq, &ares_toprgu_lease_work_item,
 				ARES_TOPRGU_PING_PERIOD_SEC * HZ)) {
 		pr_err("Ares TOPRGU lease: workqueue setup failed\n");

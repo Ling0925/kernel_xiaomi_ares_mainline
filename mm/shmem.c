@@ -5252,7 +5252,85 @@ static const struct address_space_operations shmem_aops = {
 	.error_remove_folio = shmem_error_remove_folio,
 };
 
+
+#ifdef CONFIG_ANDROID_MEMFD_ASHMEM_COMPAT
+#include <linux/ashmem.h>
+#include <linux/memfd.h>
+#include <linux/mman.h>
+#include <linux/capability.h>
+
+/* C translation of ACK android16-6.12 ashmem.rs memfd-only ioctl semantics. */
+static long android_memfd_ashmem_ioctl(struct file *file, unsigned int cmd,
+                                     unsigned long arg)
+{
+ struct inode *inode = file_inode(file);
+ long seals, ret;
+ unsigned long prot, ino;
+ struct name_snapshot snapshot;
+ const char *name;
+ size_t len;
+ if (!(SHMEM_I(inode)->flags & SHMEM_FL_MEMFD))
+  return -ENOTTY;
+#ifdef CONFIG_COMPAT
+ if (cmd == _IOW(__ASHMEMIOC, 5, __u32))
+  cmd = ASHMEM_SET_PROT_MASK;
+ if (cmd == _IOR(__ASHMEMIOC, 11, __u32)) {
+  __u32 id = inode->i_ino;
+  return copy_to_user(compat_ptr(arg), &id, sizeof(id)) ? -EFAULT : 0;
+ }
+#endif
+ switch (cmd) {
+ case ASHMEM_GET_SIZE:
+  return i_size_read(inode);
+ case ASHMEM_GET_NAME:
+  take_dentry_name_snapshot(&snapshot, file->f_path.dentry);
+  name = snapshot.name.name;
+  if (!strncmp(name, "memfd:", 6))
+   name += 6;
+  len = min_t(size_t, strlen(name), ASHMEM_NAME_LEN - 1);
+  ret = copy_to_user((void __user *)arg, name, len) ||
+        put_user('\0', (char __user *)arg + len) ? -EFAULT : 0;
+  release_dentry_name_snapshot(&snapshot);
+  return ret;
+ case ASHMEM_SET_PROT_MASK:
+ case ASHMEM_GET_PROT_MASK:
+  seals = memfd_fcntl(file, F_GET_SEALS, 0);
+  if (seals < 0)
+   return seals;
+  prot = PROT_READ | PROT_EXEC;
+  if (!(seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)))
+   prot |= PROT_WRITE;
+  if (cmd == ASHMEM_GET_PROT_MASK)
+   return prot;
+  if (!(prot & PROT_WRITE) && (arg & PROT_WRITE))
+   return -EINVAL;
+  if ((prot & PROT_WRITE) && !(arg & PROT_WRITE))
+   return memfd_fcntl(file, F_ADD_SEALS, F_SEAL_FUTURE_WRITE);
+  return 0;
+ case ASHMEM_GET_FILE_ID:
+  ino = inode->i_ino;
+  return copy_to_user((void __user *)arg, &ino, sizeof(ino)) ? -EFAULT : 0;
+ case ASHMEM_PIN:
+  return ASHMEM_NOT_PURGED;
+ case ASHMEM_UNPIN:
+  return 0;
+ case ASHMEM_GET_PIN_STATUS:
+  return ASHMEM_IS_PINNED;
+ case ASHMEM_PURGE_ALL_CACHES:
+  return capable(CAP_SYS_ADMIN) ? 0 : -EPERM;
+ default:
+  return -ENOTTY;
+ }
+}
+#endif
+
 static const struct file_operations shmem_file_operations = {
+#ifdef CONFIG_ANDROID_MEMFD_ASHMEM_COMPAT
+ .unlocked_ioctl = android_memfd_ashmem_ioctl,
+#ifdef CONFIG_COMPAT
+ .compat_ioctl = android_memfd_ashmem_ioctl,
+#endif
+#endif
 	.mmap		= shmem_mmap,
 	.open		= shmem_file_open,
 	.get_unmapped_area = shmem_get_unmapped_area,

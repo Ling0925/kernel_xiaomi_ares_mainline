@@ -6,6 +6,9 @@
 
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
+#include <linux/mfd/syscon.h>
+#include <linux/regmap.h>
+#include <linux/unaligned.h>
 #include <linux/delay.h>
 #include <linux/debugfs.h>
 #include <linux/init.h>
@@ -14,6 +17,7 @@
 #include <linux/kernel.h>
 #include <linux/nvmem-consumer.h>
 #include <linux/of.h>
+#include <linux/of_address.h>
 #include <linux/platform_device.h>
 #include <linux/reset.h>
 #include <linux/thermal.h>
@@ -134,6 +138,7 @@ struct lvts_data {
 	int temp_offset;
 	int gt_calib_bit_offset;
 	unsigned int def_calibration;
+	bool mt6893;
 };
 
 struct lvts_sensor {
@@ -150,6 +155,8 @@ struct lvts_ctrl {
 	struct lvts_sensor sensors[LVTS_SENSOR_MAX];
 	const struct lvts_data *lvts_data;
 	u32 calibration[LVTS_SENSOR_MAX];
+	u32 rc_reference;
+	u8 controller_index;
 	u8 valid_sensor_mask;
 	int mode;
 	void __iomem *base;
@@ -163,12 +170,15 @@ struct lvts_domain {
 	struct clk *clk;
 	int num_lvts_ctrl;
 	void __iomem *base;
+	phys_addr_t phys_base;
 	size_t calib_len;
 	u8 *calib;
 #ifdef CONFIG_DEBUG_FS
 	struct dentry *dom_dentry;
 #endif
 };
+
+#include "lvts_mt6893.inc"
 
 #ifdef CONFIG_MTK_LVTS_THERMAL_DEBUGFS
 
@@ -281,7 +291,7 @@ static int lvts_raw_to_temp(u32 raw_temp, int temp_factor)
 
 static u32 lvts_temp_to_raw(int temperature, int temp_factor)
 {
-	u32 raw_temp = ((s64)(golden_temp_offset - temperature)) << 14;
+	s64 raw_temp = ((s64)golden_temp_offset - temperature) << 14;
 
 	raw_temp = div_s64(raw_temp, -temp_factor);
 
@@ -323,7 +333,7 @@ static int lvts_get_temp(struct thermal_zone_device *tz, int *temp)
 	 * functionning temperature and directly jump to a system
 	 * shutdown.
 	 */
-	if (rc)
+	if (rc || (lvts_data->mt6893 && !(value & 0xffff)))
 		return -EAGAIN;
 
 	*temp = lvts_raw_to_temp(value & 0xFFFF, lvts_data->temp_factor);
@@ -716,6 +726,22 @@ static int lvts_calibration_init(struct device *dev, struct lvts_ctrl *lvts_ctrl
 
 	/* A zero value for gt means that device has invalid efuse data */
 	gt = (((u32 *)efuse_calibration)[0] >> lvts_ctrl->lvts_data->gt_calib_bit_offset) & 0xff;
+	if (lvts_ctrl->lvts_data->mt6893) {
+		u32 *words = (u32 *)efuse_calibration;
+		unsigned int first = lvts_ctrl_data->lvts_sensor[0].dt_id;
+		unsigned int tc = first < 2 ? 0 : first < 4 ? 1 : first < 8 ? 2 :
+				first < 10 ? 3 : first < 12 ? 4 : first < 14 ? 5 : 6;
+		unsigned int w = 1 + 3 * (tc - 1);
+
+		if (calib_len != 22 * sizeof(u32) || !gt || gt >= 62)
+			return -ENODATA;
+		lvts_ctrl->controller_index = tc;
+		lvts_ctrl->rc_reference = tc ?
+			((words[w] >> 24) << 16) | ((words[w + 1] >> 24) << 8) |
+			(words[w + 2] >> 24) : words[21] & 0xffffff;
+		if (!lvts_ctrl->rc_reference)
+			return -ENODATA;
+	}
 
 	lvts_for_each_valid_sensor(i, lvts_ctrl_data) {
 		const struct lvts_sensor_data *sensor =
@@ -755,6 +781,9 @@ static int lvts_calibration_read(struct device *dev, struct lvts_domain *lvts_td
 	struct nvmem_cell *cell;
 	struct property *prop;
 	const char *cell_name;
+
+	if (lvts_data->mt6893)
+		return mt6893_read_calibration(dev, lvts_td);
 
 	of_property_for_each_string(np, "nvmem-cell-names", prop, cell_name) {
 		size_t len;
@@ -838,7 +867,15 @@ static int lvts_ctrl_init(struct device *dev, struct lvts_domain *lvts_td,
 
 	for (i = 0; i < lvts_data->num_lvts_ctrl; i++) {
 
-		lvts_ctrl[i].base = lvts_td->base + lvts_data->lvts_ctrl[i].offset;
+		if (lvts_data->mt6893) {
+			struct resource reg = DEFINE_RES_MEM(lvts_td->phys_base +
+				lvts_data->lvts_ctrl[i].offset, 0x100);
+			lvts_ctrl[i].base = devm_ioremap_resource(dev, &reg);
+			if (IS_ERR(lvts_ctrl[i].base))
+				return PTR_ERR(lvts_ctrl[i].base);
+		} else {
+			lvts_ctrl[i].base = lvts_td->base + lvts_data->lvts_ctrl[i].offset;
+		}
 		lvts_ctrl[i].lvts_data = lvts_data;
 
 		ret = lvts_sensor_init(dev, &lvts_ctrl[i],
@@ -906,7 +943,7 @@ static void lvts_ctrl_monitor_enable(struct device *dev, struct lvts_ctrl *lvts_
  * each write in the configuration register must be separated by a
  * delay of 2 us.
  */
-static void lvts_write_config(struct lvts_ctrl *lvts_ctrl, const u32 *cmds, int nr_cmds)
+static int lvts_write_config(struct lvts_ctrl *lvts_ctrl, const u32 *cmds, int nr_cmds)
 {
 	int i;
 
@@ -916,7 +953,15 @@ static void lvts_write_config(struct lvts_ctrl *lvts_ctrl, const u32 *cmds, int 
 	for (i = 0; i < nr_cmds; i++) {
 		writel(cmds[i], LVTS_CONFIG(lvts_ctrl->base));
 		usleep_range(2, 4);
+		if (lvts_ctrl->lvts_data->mt6893) {
+			u32 value;
+			int ret = readl_poll_timeout(LVTS_CONFIG(lvts_ctrl->base), value,
+						    !(value & BIT(24)), 2, 200);
+			if (ret)
+				return ret;
+		}
 	}
+	return 0;
 }
 
 static int lvts_irq_init(struct lvts_ctrl *lvts_ctrl)
@@ -954,7 +999,9 @@ static int lvts_irq_init(struct lvts_ctrl *lvts_ctrl)
 	 * The LVTS_MONINT register layout is the same as the LVTS_MONINTSTS
 	 * register, except we set the bits to enable the interrupt.
 	 */
-	writel(0, LVTS_MONINT(lvts_ctrl->base));
+	writel(lvts_ctrl->lvts_data->mt6893 ?
+	       readl(LVTS_MONINT(lvts_ctrl->base)) & GENMASK(31, 29) : 0,
+	       LVTS_MONINT(lvts_ctrl->base));
 
 	return 0;
 }
@@ -992,7 +1039,10 @@ static int lvts_ctrl_connect(struct device *dev, struct lvts_ctrl *lvts_ctrl)
 	const struct lvts_data *lvts_data = lvts_ctrl->lvts_data;
 	u32 id;
 
-	lvts_write_config(lvts_ctrl, lvts_data->conn_cmd, lvts_data->num_conn_cmd);
+	int ret = lvts_write_config(lvts_ctrl, lvts_data->conn_cmd,
+				    lvts_data->num_conn_cmd);
+	if (ret)
+		return ret;
 
 	/*
 	 * LVTS_ID : Get ID and status of the thermal controller
@@ -1005,6 +1055,8 @@ static int lvts_ctrl_connect(struct device *dev, struct lvts_ctrl *lvts_ctrl)
 	id = readl(LVTS_ID(lvts_ctrl->base));
 	if (!(id & BIT(7)))
 		return -EIO;
+	if (lvts_data->mt6893 && (id & 0xff) != 0x81 + lvts_ctrl->controller_index)
+		return -ENODEV;
 
 	return 0;
 }
@@ -1013,9 +1065,8 @@ static int lvts_ctrl_initialize(struct device *dev, struct lvts_ctrl *lvts_ctrl)
 {
 	const struct lvts_data *lvts_data = lvts_ctrl->lvts_data;
 
-	lvts_write_config(lvts_ctrl, lvts_data->init_cmd, lvts_data->num_init_cmd);
-
-	return 0;
+	return lvts_write_config(lvts_ctrl, lvts_data->init_cmd,
+				 lvts_data->num_init_cmd);
 }
 
 static int lvts_ctrl_calibrate(struct device *dev, struct lvts_ctrl *lvts_ctrl)
@@ -1027,6 +1078,12 @@ static int lvts_ctrl_calibrate(struct device *dev, struct lvts_ctrl *lvts_ctrl)
 		LVTS_EDATA02(lvts_ctrl->base),
 		LVTS_EDATA03(lvts_ctrl->base)
 	};
+
+	if (lvts_ctrl->lvts_data->mt6893) {
+		int ret = mt6893_manual_rck(lvts_ctrl);
+		if (ret)
+			return ret;
+	}
 
 	/*
 	 * LVTS_EDATA0X : Efuse calibration reference value for sensor X
@@ -1063,6 +1120,8 @@ static int lvts_ctrl_configure(struct device *dev, struct lvts_ctrl *lvts_ctrl)
 	 */
 	value = 0x300;
 	value = LVTS_CALSCALE_CONF;
+	if (lvts_ctrl->lvts_data->mt6893)
+		writel(value, LVTS_CALSCALE(lvts_ctrl->base));
 
 	/*
 	 * LVTS_MSRCTL0 : Sensor filtering strategy
@@ -1244,7 +1303,7 @@ static int lvts_domain_init(struct device *dev, struct lvts_domain *lvts_td,
 	if (ret)
 		return ret;
 
-	ret = lvts_domain_reset(dev, lvts_td->reset);
+	ret = lvts_data->mt6893 ? 0 : lvts_domain_reset(dev, lvts_td->reset);
 	if (ret) {
 		dev_dbg(dev, "Failed to reset domain");
 		return ret;
@@ -1322,7 +1381,8 @@ static int lvts_probe(struct platform_device *pdev)
 	if (!lvts_data)
 		return -ENODEV;
 
-	lvts_td->clk = devm_clk_get_enabled(dev, NULL);
+	lvts_td->clk = lvts_data->mt6893 ? mt6893_get_thermal_clock(dev) :
+		devm_clk_get_enabled(dev, NULL);
 	if (IS_ERR(lvts_td->clk))
 		return dev_err_probe(dev, PTR_ERR(lvts_td->clk), "Failed to retrieve clock\n");
 
@@ -1330,13 +1390,18 @@ static int lvts_probe(struct platform_device *pdev)
 	if (!res)
 		return dev_err_probe(dev, (-ENXIO), "No IO resource\n");
 
-	lvts_td->base = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
-	if (IS_ERR(lvts_td->base))
-		return dev_err_probe(dev, PTR_ERR(lvts_td->base), "Failed to map io resource\n");
-
-	lvts_td->reset = devm_reset_control_get_by_index(dev, 0);
-	if (IS_ERR(lvts_td->reset))
-		return dev_err_probe(dev, PTR_ERR(lvts_td->reset), "Failed to get reset control\n");
+	if (lvts_data->mt6893) {
+		if (res->start != 0x1100b000 || resource_size(res) < 0x26d300)
+			return -EINVAL;
+		lvts_td->phys_base = res->start;
+	} else {
+		lvts_td->base = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
+		if (IS_ERR(lvts_td->base))
+			return PTR_ERR(lvts_td->base);
+		lvts_td->reset = devm_reset_control_get_by_index(dev, 0);
+		if (IS_ERR(lvts_td->reset))
+			return dev_err_probe(dev, PTR_ERR(lvts_td->reset), "Failed to get reset control\n");
+	}
 
 	irq = platform_get_irq(pdev, 0);
 	if (irq < 0)
@@ -1357,6 +1422,16 @@ static int lvts_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to request interrupt\n");
 
+	if (lvts_data->mt6893) {
+		irq = platform_get_irq(pdev, 1);
+		if (irq < 0)
+			return irq;
+		ret = devm_request_threaded_irq(dev, irq, NULL, lvts_irq_handler,
+					       IRQF_ONESHOT, dev_name(dev), lvts_td);
+		if (ret)
+			return ret;
+		dev_info(dev, "MT6893 calibrated LVTS: 7 controllers, 17 physical sensors\n");
+	}
 	platform_set_drvdata(pdev, lvts_td);
 
 	return 0;
@@ -1856,7 +1931,37 @@ static const struct lvts_data mt8195_lvts_ap_data = {
 	.def_calibration = 35000,
 };
 
+static const u32 mt6893_conn_cmds[] = { 0x8103ffff, 0x8502fc55 };
+static const u32 mt6893_init_cmds[] = {
+ 0x81030300, 0x81030420, 0x81030500, 0x81030ac4, 0x81030c7c,
+ 0x8103098d, 0x810308f5, 0x810308fc, 0x810308f5, 0x810307a6,
+};
+static const struct lvts_ctrl_data mt6893_ctrls[] = {
+	{ .lvts_sensor = { { .dt_id = 0, .cal_offsets = { 4, 5, 6 } }, { .dt_id = 1, .cal_offsets = { 8, 9, 10 } } },
+	  VALID_SENSOR_MAP(1, 1, 0, 0), .offset = 0x26d000, .mode = LVTS_MSR_FILTERED_MODE },
+	{ .lvts_sensor = { { .dt_id = 2, .cal_offsets = { 12, 13, 14 } }, { .dt_id = 3, .cal_offsets = { 16, 17, 18 } } },
+	  VALID_SENSOR_MAP(1, 1, 0, 0), .offset = 0x26d100, .mode = LVTS_MSR_FILTERED_MODE },
+	{ .lvts_sensor = { { .dt_id = 4, .cal_offsets = { 20, 21, 22 } }, { .dt_id = 5, .cal_offsets = { 24, 25, 26 } }, { .dt_id = 6, .cal_offsets = { 28, 29, 30 } }, { .dt_id = 7, .cal_offsets = { 32, 33, 34 } } },
+	  VALID_SENSOR_MAP(1, 1, 1, 1), .offset = 0x26d200, .mode = LVTS_MSR_FILTERED_MODE },
+	{ .lvts_sensor = { { .dt_id = 8, .cal_offsets = { 36, 37, 38 } }, { .dt_id = 9, .cal_offsets = { 40, 41, 42 } } },
+	  VALID_SENSOR_MAP(1, 1, 0, 0), .offset = 0x0, .mode = LVTS_MSR_FILTERED_MODE },
+	{ .lvts_sensor = { { .dt_id = 10, .cal_offsets = { 44, 45, 46 } }, { .dt_id = 11, .cal_offsets = { 48, 49, 50 } } },
+	  VALID_SENSOR_MAP(1, 1, 0, 0), .offset = 0x100, .mode = LVTS_MSR_FILTERED_MODE },
+	{ .lvts_sensor = { { .dt_id = 12, .cal_offsets = { 52, 53, 54 } }, { .dt_id = 13, .cal_offsets = { 56, 57, 58 } } },
+	  VALID_SENSOR_MAP(1, 1, 0, 0), .offset = 0x200, .mode = LVTS_MSR_FILTERED_MODE },
+	{ .lvts_sensor = { { .dt_id = 14, .cal_offsets = { 60, 61, 62 } }, { .dt_id = 15, .cal_offsets = { 64, 65, 66 } }, { .dt_id = 16, .cal_offsets = { 68, 69, 70 } } },
+	  VALID_SENSOR_MAP(1, 1, 1, 0), .offset = 0x300, .mode = LVTS_MSR_FILTERED_MODE },
+};
+static const struct lvts_data mt6893_data = {
+ .lvts_ctrl = mt6893_ctrls, .num_lvts_ctrl = ARRAY_SIZE(mt6893_ctrls),
+ .conn_cmd = mt6893_conn_cmds, .num_conn_cmd = ARRAY_SIZE(mt6893_conn_cmds),
+ .init_cmd = mt6893_init_cmds, .num_init_cmd = ARRAY_SIZE(mt6893_init_cmds),
+ .temp_factor = -252500, .temp_offset = 252500, .gt_calib_bit_offset = 24,
+ .mt6893 = true,
+};
+
 static const struct of_device_id lvts_of_match[] = {
+	{ .compatible = "mediatek,therm_ctrl", .data = &mt6893_data },
 	{ .compatible = "mediatek,mt7988-lvts-ap", .data = &mt7988_lvts_ap_data },
 	{ .compatible = "mediatek,mt8186-lvts", .data = &mt8186_lvts_data },
 	{ .compatible = "mediatek,mt8188-lvts-mcu", .data = &mt8188_lvts_mcu_data },

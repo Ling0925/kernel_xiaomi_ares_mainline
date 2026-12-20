@@ -4811,7 +4811,8 @@ static int hci_set_event_mask_page_2_sync(struct hci_dev *hdev)
 /* Read local codec list if the HCI command is supported */
 static int hci_read_local_codecs_sync(struct hci_dev *hdev)
 {
-	if (hdev->commands[45] & 0x04)
+	if ((hdev->commands[45] & 0x04) &&
+	    !hci_test_quirk(hdev, HCI_QUIRK_BROKEN_READ_LOCAL_CODECS_V2))
 		hci_read_supported_codecs_v2(hdev);
 	else if (hdev->commands[29] & 0x20)
 		hci_read_supported_codecs(hdev);
@@ -4842,7 +4843,8 @@ static int hci_get_mws_transport_config_sync(struct hci_dev *hdev)
 /* Check for Synchronization Train support */
 static int hci_read_sync_train_params_sync(struct hci_dev *hdev)
 {
-	if (!lmp_sync_train_capable(hdev))
+	if (!lmp_sync_train_capable(hdev) ||
+	    hci_test_quirk(hdev, HCI_QUIRK_BROKEN_READ_SYNC_TRAIN_PARAMS))
 		return 0;
 
 	return __hci_cmd_sync_status(hdev, HCI_OP_READ_SYNC_TRAIN_PARAMS,
@@ -5043,6 +5045,10 @@ static const struct {
 	unsigned long quirk;
 	const char *desc;
 } hci_broken_table[] = {
+	HCI_QUIRK_BROKEN(READ_LOCAL_CODECS_V2,
+			 "HCI Read Local Supported Codecs V2 is broken."),
+	HCI_QUIRK_BROKEN(READ_SYNC_TRAIN_PARAMS,
+			 "HCI Read Synchronization Train Parameters is broken."),
 	HCI_QUIRK_BROKEN(LOCAL_COMMANDS,
 			 "HCI Read Local Supported Commands not supported"),
 	HCI_QUIRK_BROKEN(STORED_LINK_KEY,

@@ -44,6 +44,9 @@ struct shmem_inode_info {
 	struct inode		vfs_inode;
 };
 
+/* Android memfd-only ashmem compatibility; same marker as ACK6.12. */
+#define SHMEM_FL_MEMFD 0x40000000
+
 #define SHMEM_FL_USER_VISIBLE		(FS_FL_USER_VISIBLE | FS_CASEFOLD_FL)
 #define SHMEM_FL_USER_MODIFIABLE \
 	(FS_IMMUTABLE_FL | FS_APPEND_FL | FS_NODUMP_FL | FS_NOATIME_FL | FS_CASEFOLD_FL)

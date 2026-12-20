@@ -62,6 +62,10 @@ struct nf_conntrack_net {
 #ifdef CONFIG_NF_CONNTRACK_EVENTS
 	struct nf_conntrack_net_ecache ecache;
 #endif
+#ifdef CONFIG_NF_CT_PROTO_GRE
+	/* Keep struct net and its embedded conntrack state ABI unchanged. */
+	struct nf_gre_net gre;
+#endif
 };
 
 #include <linux/types.h>

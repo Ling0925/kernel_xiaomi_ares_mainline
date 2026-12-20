@@ -62,6 +62,7 @@ enum {
 	MT8192_DAI_PCM_1,
 	MT8192_DAI_PCM_2,
 	MT8192_DAI_TDM,
+	MT8192_DAI_ARES_SPEECH,
 	MT8192_DAI_NUM,
 };
 
@@ -128,6 +129,8 @@ enum {
 struct clk;
 
 struct mt8192_afe_private {
+	bool ares;
+	struct regmap *audsys;
 	struct clk **clk;
 	struct regmap *topckgen;
 	struct regmap *apmixedsys;

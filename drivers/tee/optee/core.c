@@ -38,7 +38,7 @@ void optee_bus_scan_rpmb(struct work_struct *work)
 					   rpmb_scan_bus_work);
 	int ret;
 
-	if (!optee->rpmb_scan_bus_done) {
+	if (!optee->legacy_mitee && !optee->rpmb_scan_bus_done) {
 		ret = optee_enumerate_devices(PTA_CMD_GET_DEVICES_RPMB);
 		optee->rpmb_scan_bus_done = !ret;
 		if (ret && ret != -ENODEV)
@@ -120,7 +120,7 @@ int optee_open(struct tee_context *ctx, bool cap_memref_null)
 			return -EBUSY;
 		}
 
-		if (!optee->scan_bus_done) {
+		if (!optee->legacy_mitee && !optee->scan_bus_done) {
 			INIT_WORK(&optee->scan_bus_work, optee_bus_scan);
 			schedule_work(&optee->scan_bus_work);
 			optee->scan_bus_done = true;
