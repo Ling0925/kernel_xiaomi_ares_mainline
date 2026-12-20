@@ -144,6 +144,9 @@ static ssize_t disp_dump_show(struct device *dev,
 	struct ares_retained *r = sdev->retained;
 	u32 cfg0 = r->topckgen ? readl(r->topckgen + 0x10) : 0;
 	u32 cfg1 = r->topckgen ? readl(r->topckgen + 0x20) : 0;
+	u32 upll = r->apmixed ? readl(r->apmixed + 0x308) : 0;
+	u32 mpll = r->apmixed ? readl(r->apmixed + 0x340) : 0;
+	u32 mmpll = r->apmixed ? readl(r->apmixed + 0x360) : 0;
 	u32 m0 = r->mipi_tx ? readl(r->mipi_tx + 0x00) : 0;
 	u32 m28 = r->mipi_tx ? readl(r->mipi_tx + 0x28) : 0;
 	u32 m2c = r->mipi_tx ? readl(r->mipi_tx + 0x2c) : 0;
@@ -153,7 +156,7 @@ static ssize_t disp_dump_show(struct device *dev,
 	u32 m3c = r->mipi_tx ? readl(r->mipi_tx + 0x3c) : 0;
 
 	return sysfs_emit(buf,
-		"topckgen: cfg0=%#x cfg1=%#x(disp_sel=%u)\n"
+		"topckgen: cfg0=%#x cfg1=%#x(disp_sel=%u) apmixed: univ=%#x main=%#x mm=%#x\n"
 		"dsc: con=%#x inten=%#x intsta=%#x err=%llu(last=%#x) mode=%#x cfg=%#x dbg=%#x obuf=%#x shadow=%#x\n"
 		"dsc_pps: 0=%#x 1=%#x 2=%#x 3=%#x 4=%#x 5=%#x 6=%#x 7=%#x\n"
 		"dsi: con=%#x mode=%#x txrx=%#x ps=%#x size=%#x ckl_wc=%#x mem_conti=%#x tcon0=%#x lccon=%#x ld0=%#x\n"
@@ -161,7 +164,7 @@ static ssize_t disp_dump_show(struct device *dev,
 		"rdma: inten=%#x intsta=%#x con=%#x gmc0=%#x gmc1=%#x fifo=%#x dvfs=%#x sram=%#x sh=%#x\n"
 		"ovl0: inten=%#x intsta=%#x en=%#x dp=%#x src=%#x l1_con=%#x l1_pitch=%#x sh=%#x\n"
 		"ovl1: en=%#x src=%#x\n",
-		cfg0, cfg1, cfg1 & 0xfU,
+		cfg0, cfg1, cfg1 & 0xfU, upll, mpll, mmpll,
 		readl(r->dsc + 0x00), readl(r->dsc + 0x04), readl(r->dsc + 0x08),
 		READ_ONCE(r->dsc_errors), READ_ONCE(r->last_dsc_int),
 		readl(r->dsc + 0x30), readl(r->dsc + 0x34),

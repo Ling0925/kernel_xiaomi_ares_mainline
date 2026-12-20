@@ -14,7 +14,7 @@ extern void ares_fts_set_fps(u32 fps);
 
 struct ares_retained {
 	void __iomem *dsi, *dsc, *mmsys, *mutex, *rdma, *ovl[2], *larb[2];
-	void __iomem *mipi_tx, *topckgen;
+	void __iomem *mipi_tx, *topckgen, *apmixed;
 	bool dsi_active;
 	int fault;
 	u64 frames;
@@ -43,7 +43,6 @@ struct ares_retained {
 	bool te_sync;
 	bool dsc_force_commit;
 	bool cklp_off;
-	bool scanout_fixed;
 	u32 mipi_rate_mbps;
 	u32 panel_fps;
 	u32 last_frame_us;
@@ -205,6 +204,7 @@ static void ares_retained_activate(struct device *dev, struct ares_retained *r)
 
 	r->mipi_tx = devm_ioremap(dev, 0x11e50000, 0x1000);
 	r->topckgen = devm_ioremap(dev, 0x10000000, 0x100);
+	r->apmixed = devm_ioremap(dev, 0x1000c000, 0x400);
 	if (r->mipi_tx)
 		r->mipi_rate_mbps = ares_mipi_tx_read_rate_mbps(r);
 
@@ -506,6 +506,7 @@ static int ares_retained_apply_panel_fps_locked(struct ares_retained *r, u32 fps
 	static const u8 dcs_120_1[] = { 0x2f, 0x02 };
 	static const u8 dcs_60_1[]  = { 0x2f, 0x01 };
 	static const u8 dcs_page1[] = { 0xf0, 0x55, 0xaa, 0x52, 0x08, 0x01 };
+	static const u8 dcs_page0[] = { 0xf0, 0x55, 0xaa, 0x52, 0x08, 0x00 };
 	static const u8 dcs_c3_820[] = { 0xc3, 0x94, 0x01, 0x8f, 0xd0, 0x20, 0x01, 0x00 };
 	static const u8 dcs_c3_488[] = { 0xc3, 0x8c, 0x01, 0x98, 0xd0, 0x20, 0x01, 0x00 };
 	const u8 *c3 = (r->mipi_rate_mbps >= 700) ? dcs_c3_820 : dcs_c3_488;
@@ -519,11 +520,88 @@ static int ares_retained_apply_panel_fps_locked(struct ares_retained *r, u32 fps
 		ret = ares_retained_dcs_write_locked(r, dcs_page1, sizeof(dcs_page1));
 	if (!ret)
 		ret = ares_retained_dcs_write_locked(r, c3, 8);
+	if (!ret)
+		ret = ares_retained_dcs_write_locked(r, dcs_page0, sizeof(dcs_page0));
 	if (!ret) {
 		r->panel_fps = fps;
 		ares_fts_set_fps(fps);
 	}
 	return ret;
+}
+
+static int ares_retained_set_disp_clk_locked(struct ares_retained *r, u32 sel)
+{
+	u32 pll_con0, cfg1;
+
+	if (!r->topckgen || !r->apmixed)
+		return -ENODEV;
+
+	/* Verify target PLL is enabled before switching disp_sel (CLK_CFG_1[3:0]). */
+	switch (sel) {
+	case 4: /* univpll_d5_d2 = 249.6 MHz (disp_step3) */
+	case 5: /* univpll_d4_d2 = 312.0 MHz (disp_step2) */
+	case 7: /* univpll_d6    = 416.0 MHz (disp_step1) */
+		pll_con0 = readl(r->apmixed + 0x308);
+		if (!(pll_con0 & BIT(0))) {
+			pr_warn("ares-lk-drm: UNIVPLL disabled (%#x); keeping disp_sel\n", pll_con0);
+			return -ENODEV;
+		}
+		break;
+	case 2: /* mainpll_d5_d2 = 218.4 MHz */
+	case 8: /* mainpll_d4    = 546.0 MHz (disp_step0) */
+		pll_con0 = readl(r->apmixed + 0x340);
+		if (!(pll_con0 & BIT(0)))
+			return -ENODEV;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	/* Glitchless MT6893 TOPCKGEN mux switch: CLR(0x28), SET(0x24), UPD(0x04 bit 4) */
+	writel(0xfU, r->topckgen + 0x28);
+	writel(sel & 0xfU, r->topckgen + 0x24);
+	writel(BIT(4), r->topckgen + 0x04);
+	udelay(20);
+	cfg1 = readl(r->topckgen + 0x20);
+	pr_info("ares-lk-drm: disp_sel switched to %u (cfg1=%#x)\n", cfg1 & 0xfU, cfg1);
+	return ((cfg1 & 0xfU) == sel) ? 0 : -EIO;
+}
+
+static int ares_retained_set_disp_clk(struct ares_retained *r, u32 sel)
+{
+	int ret;
+
+	mutex_lock(&r->dsi_lock);
+	if (!r->panel_on || r->fault) {
+		ret = -EBUSY;
+		goto out;
+	}
+	ret = ares_retained_quiesce(r);
+	if (!ret)
+		ret = ares_retained_set_disp_clk_locked(r, sel);
+out:
+	mutex_unlock(&r->dsi_lock);
+	return ret;
+}
+
+static void ares_retained_apply_dsc_hardening(struct ares_retained *r)
+{
+	mutex_lock(&r->dsi_lock);
+	if (r->panel_on && !r->fault && !ares_retained_quiesce(r)) {
+		/* Match stock 4.14 mtk_disp_dsc.c: DSC_EMPTY_FLAG_SEL, CKSM_CAL_EN, FORCE_COMMIT */
+		writel((readl(r->dsc + 0x00) & ~0xc000U) | 0x4000U, r->dsc + 0x00);
+		writel(readl(r->dsc + 0x60) | BIT(9), r->dsc + 0x60);
+		WRITE_ONCE(r->dsc_force_commit, true);
+		writel(readl(r->dsc + 0x200) | BIT(1), r->dsc + 0x200);
+		/* Disable redundant LK OVL0_2L background layer to halve display DRAM/SMI traffic */
+		writel(0, r->ovl[1] + 0x2c);
+		/* Keep RDMA0 ultra/pre-ultra FIFO thresholds high under GPU+CPU memory bursts */
+		writel(0x5fff0fffU, r->rdma + 0x30);
+		writel(0x5fff0fffU, r->rdma + 0x34);
+		pr_info("ares-lk-drm: applied stock 4.14 DSC/OVL1/RDMA hardening (dsc=%#x dbg=%#x ovl1=%#x)\n",
+			readl(r->dsc + 0x00), readl(r->dsc + 0x60), readl(r->ovl[1] + 0x2c));
+	}
+	mutex_unlock(&r->dsi_lock);
 }
 
 static int ares_retained_set_mipi_rate(struct ares_retained *r, u32 rate_mbps)
@@ -553,6 +631,13 @@ static int ares_retained_set_mipi_rate(struct ares_retained *r, u32 rate_mbps)
 	/* Drop HS clock lane briefly while updating PLL & DPHY timing. */
 	writel(readl(r->dsi + 0x104) & ~BIT(0), r->dsi + 0x104);
 	udelay(20);
+
+	/*
+	 * Disable LK's 488 Mbps SSC modulation (MIPITX_PLL_CON2 = 0) before
+	 * re-locking the D-PHY PLL at the new rate; matches stock 4.14
+	 * mtk_mipi_tx_pll_prepare_mt6885().
+	 */
+	writel(0, r->mipi_tx + 0x34);
 
 	pcw = ares_dsi_get_pcw(rate_mbps, txdiv);
 	writel(pcw, r->mipi_tx + 0x2c);
@@ -747,12 +832,6 @@ static int ares_retained_scanout(struct ares_retained *r, u32 address,
 	ret = ares_retained_quiesce(r);
 	if (ret)
 		goto out;
-	if (READ_ONCE(r->scanout_fixed)) {
-		address = 0x78016000;
-		pitch = 4320;
-		format = DRM_FORMAT_ARGB8888;
-		opaque = false;
-	}
 	/* XR24 has undefined X bytes: constant blending must ignore pixel alpha. */
 	ret = ares_retained_set_address(r, address, pitch, format, opaque);
 	if (ret)
@@ -829,10 +908,16 @@ static int ares_retained_tune(struct ares_retained *r, const char *cmd)
 		writel(0x437d0346U, r->rdma + 0x34);
 	} else if (!strcmp(cmd, "mipi_ssc=0") && r->mipi_tx) {
 		writel(0, r->mipi_tx + 0x34);
-	} else if (!strcmp(cmd, "scanout_fixed=1")) {
-		WRITE_ONCE(r->scanout_fixed, true);
-	} else if (!strcmp(cmd, "scanout_fixed=0")) {
-		WRITE_ONCE(r->scanout_fixed, false);
+	} else if (!strcmp(cmd, "disp_clk=546")) {
+		ret = ares_retained_set_disp_clk_locked(r, 8);
+	} else if (!strcmp(cmd, "disp_clk=416")) {
+		ret = ares_retained_set_disp_clk_locked(r, 7);
+	} else if (!strcmp(cmd, "disp_clk=312")) {
+		ret = ares_retained_set_disp_clk_locked(r, 5);
+	} else if (!strcmp(cmd, "disp_clk=249")) {
+		ret = ares_retained_set_disp_clk_locked(r, 4);
+	} else if (!strcmp(cmd, "disp_clk=218")) {
+		ret = ares_retained_set_disp_clk_locked(r, 2);
 	} else {
 		ret = -EINVAL;
 	}

@@ -993,8 +993,15 @@ static struct ares_lk_device *ares_lk_device_create(struct drm_driver *drv,
 	if (IS_ERR(sdev->retained))
 		return ERR_CAST(sdev->retained);
 	ares_retained_activate(&pdev->dev, sdev->retained);
-	/* Switch DSI link to official 820 Mbps + matching 0xC3 at boot for <8ms scanout */
+	/* Switch DSI link to official 820 Mbps (SSC disabled) + matching 0xC3 at boot */
 	(void)ares_retained_set_mipi_rate(sdev->retained, 820);
+	/*
+	 * Lower DISP clock from 546 MHz (disp_step0, requires 725-750mV VCORE)
+	 * to 416 MHz (disp_step1, univpll_d6) for DSC timing margin without
+	 * mmdvfs VCORE boosting, and apply stock 4.14 DSC/OVL1/RDMA hardening.
+	 */
+	(void)ares_retained_set_disp_clk(sdev->retained, 7);
+	ares_retained_apply_dsc_hardening(sdev->retained);
 	/* Clear boot-time sticky RDMA/OVL status bits so runtime underflows are exact */
 	writel(0, sdev->retained->rdma + 0x04);
 	writel(0, sdev->retained->ovl[0] + 0x08);
