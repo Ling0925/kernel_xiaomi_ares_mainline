@@ -14,7 +14,7 @@ extern void ares_fts_set_fps(u32 fps);
 
 struct ares_retained {
 	void __iomem *dsi, *dsc, *mmsys, *mutex, *rdma, *ovl[2], *larb[2];
-	void __iomem *mipi_tx, *topckgen, *apmixed;
+	void __iomem *smi_common, *mipi_tx, *topckgen, *apmixed;
 	bool dsi_active;
 	int fault;
 	u64 frames;
@@ -84,8 +84,10 @@ static struct ares_retained *ares_retained_init(struct device *dev,
 	r->ovl[1] = devm_ioremap(dev, 0x14001000, 0x1000);
 	r->larb[0] = devm_ioremap(dev, 0x14118000, 0x1000);
 	r->larb[1] = devm_ioremap(dev, 0x14119000, 0x1000);
+	r->smi_common = devm_ioremap(dev, 0x1411f000, 0x1000);
 	if (!r->dsi || !r->dsc || !r->mmsys || !r->mutex || !r->rdma ||
-	    !r->ovl[0] || !r->ovl[1] || !r->larb[0] || !r->larb[1])
+	    !r->ovl[0] || !r->ovl[1] || !r->larb[0] || !r->larb[1] ||
+	    !r->smi_common)
 		return ERR_PTR(-ENOMEM);
 
 #define EXPECT(block, off, mask, val) do { \
@@ -373,7 +375,7 @@ static int ares_retained_frame(struct ares_retained *r)
 			r->last_rdma_int = r_int;
 			writel(0, r->rdma + 0x04);
 		}
-		if (o_int & (BIT(3) | GENMASK(13, 4))) {
+		if (o_int & (BIT(2) | BIT(3) | GENMASK(13, 4))) {
 			r->ovl_errors++;
 			r->last_ovl_int = o_int;
 			writel(0, r->ovl[0] + 0x08);
@@ -413,6 +415,8 @@ static int ares_retained_dcs_write_locked(struct ares_retained *r,
 		writel(readl(r->dsi + 0x10) | BIT(1), r->dsi + 0x10);
 		r->dsi_active = true;
 	}
+	if (READ_ONCE(r->cklp_off))
+		txrx_base &= ~BIT(16);
 	/* EXT_TE_EN must be 0 during DCS commands (mtk_dsi.c:2133). */
 	writel(txrx_base & ~BIT(9), r->dsi + 0x18);
 	writel(0, r->dsi + 0x08);
@@ -595,16 +599,38 @@ static void ares_retained_apply_dsc_hardening(struct ares_retained *r)
 		writel(readl(r->dsc + 0x200) | BIT(1), r->dsc + 0x200);
 		/* Disable redundant LK OVL0_2L background layer to halve display DRAM/SMI traffic */
 		writel(0, r->ovl[1] + 0x2c);
-		/* Keep RDMA0 ultra/pre-ultra FIFO thresholds high under GPU+CPU memory bursts */
-		writel(0x5fff0fffU, r->rdma + 0x30);
-		writel(0x5fff0fffU, r->rdma + 0x34);
-		pr_info("ares-lk-drm: applied stock 4.14 DSC/OVL1/RDMA hardening (dsc=%#x dbg=%#x ovl1=%#x)\n",
+		/*
+		 * Keep RDMA0 pre-ultra forced and ULTRA unblocked (BIT 30 = 0 on GMC_S1)
+		 * so display DMA stays ahead of GPU/CPU memory bursts.
+		 */
+		writel(0xdfff0fffU, r->rdma + 0x30);
+		writel(0x1fff0fffU, r->rdma + 0x34);
+		/* Stock mt6885/smi_conf.h SMI_COMMON + LARB0 display QoS & FORCE_ULTRA */
+		if (r->smi_common) {
+			writel(0x0000000bU, r->smi_common + 0x100);
+			writel(0x00004514U, r->smi_common + 0x220);
+			writel(0x0e100e10U, r->smi_common + 0x234);
+			writel(0x0506090aU, r->smi_common + 0x238);
+			writel(0x0506090aU, r->smi_common + 0x23c);
+			writel(0x000004f1U, r->smi_common + 0x300);
+			writel(0x00000001U, r->smi_common + 0x444);
+		}
+		writel(0x00000001U, r->larb[0] + 0x020);
+		writel(0x00370256U, r->larb[0] + 0x024);
+		writel(0x00000001U, r->larb[0] + 0x040);
+		writel(0x00000007U, r->larb[0] + 0x114);
+		writel(0x00000007U, r->larb[0] + 0x118);
+		writel(0x00000007U, r->larb[0] + 0x11c);
+		writel(0x00370256U, r->larb[0] + 0x524);
+		writel(0x00007fffU, r->larb[0] + 0x078);
+		writel(0x00007fffU, r->larb[0] + 0x07c);
+		pr_info("ares-lk-drm: applied stock 4.14 DSC/OVL1/RDMA/SMI hardening (dsc=%#x dbg=%#x ovl1=%#x)\n",
 			readl(r->dsc + 0x00), readl(r->dsc + 0x60), readl(r->ovl[1] + 0x2c));
 	}
 	mutex_unlock(&r->dsi_lock);
 }
 
-static int ares_retained_set_mipi_rate(struct ares_retained *r, u32 rate_mbps)
+static int ares_retained_set_mipi_rate_locked(struct ares_retained *r, u32 rate_mbps)
 {
 	u32 txdiv, txdiv0, pcw, con1;
 	int ret;
@@ -619,14 +645,9 @@ static int ares_retained_set_mipi_rate(struct ares_retained *r, u32 rate_mbps)
 		txdiv0 = 3;
 	}
 
-	mutex_lock(&r->dsi_lock);
-	if (!r->panel_on || r->fault) {
-		ret = -EBUSY;
-		goto out;
-	}
 	ret = ares_retained_quiesce(r);
 	if (ret)
-		goto out;
+		return ret;
 
 	/* Drop HS clock lane briefly while updating PLL & DPHY timing. */
 	writel(readl(r->dsi + 0x104) & ~BIT(0), r->dsi + 0x104);
@@ -663,6 +684,19 @@ static int ares_retained_set_mipi_rate(struct ares_retained *r, u32 rate_mbps)
 	pr_info("ares-lk-drm: MIPI_TX0 rate switched to req=%uMbps actual=%uMbps (con0=%#x con1=%#x)\n",
 		rate_mbps, r->mipi_rate_mbps,
 		readl(r->mipi_tx + 0x2c), readl(r->mipi_tx + 0x30));
+	return 0;
+}
+
+static int ares_retained_set_mipi_rate(struct ares_retained *r, u32 rate_mbps)
+{
+	int ret;
+
+	mutex_lock(&r->dsi_lock);
+	if (!r->panel_on || r->fault) {
+		ret = -EBUSY;
+		goto out;
+	}
+	ret = ares_retained_set_mipi_rate_locked(r, rate_mbps);
 out:
 	mutex_unlock(&r->dsi_lock);
 	return ret;
@@ -670,10 +704,13 @@ out:
 
 static int ares_retained_set_panel_fps(struct ares_retained *r, u32 fps)
 {
+	u32 target_rate;
 	int ret;
 
 	if (fps != 60 && fps != 120)
 		return -EINVAL;
+	/* Stock panel-k10-42-02-0a-dsc-cmd pairs 60 Hz -> 488 Mbps, 120 Hz -> 820 Mbps. */
+	target_rate = (fps == 120) ? 820U : 488U;
 
 	mutex_lock(&r->dsi_lock);
 	if (!r->panel_on || r->fault) {
@@ -682,14 +719,16 @@ static int ares_retained_set_panel_fps(struct ares_retained *r, u32 fps)
 		ret = 0;
 		goto out;
 	}
-	if (r->panel_fps == fps) {
+	if (r->panel_fps == fps &&
+	    ((fps == 120 && r->mipi_rate_mbps >= 700) ||
+	     (fps == 60 && r->mipi_rate_mbps < 700))) {
 		ret = 0;
 		goto out;
 	}
-	ret = ares_retained_quiesce(r);
-	if (ret)
-		goto out;
-	ret = ares_retained_apply_panel_fps_locked(r, fps);
+	r->panel_fps = fps;
+	ret = ares_retained_set_mipi_rate_locked(r, target_rate);
+	if (!ret)
+		ares_fts_set_fps(fps);
 out:
 	mutex_unlock(&r->dsi_lock);
 	return ret;
@@ -901,8 +940,8 @@ static int ares_retained_tune(struct ares_retained *r, const char *cmd)
 	} else if (!strcmp(cmd, "wait_fifo=0")) {
 		writel(readl(r->dsi + 0x10) & ~BIT(27), r->dsi + 0x10);
 	} else if (!strcmp(cmd, "rdma_ultra=1")) {
-		writel(0x5fff0fffU, r->rdma + 0x30);
-		writel(0x5fff0fffU, r->rdma + 0x34);
+		writel(0xdfff0fffU, r->rdma + 0x30);
+		writel(0x1fff0fffU, r->rdma + 0x34);
 	} else if (!strcmp(cmd, "rdma_ultra=0")) {
 		writel(0x43a1037dU, r->rdma + 0x30);
 		writel(0x437d0346U, r->rdma + 0x34);

@@ -130,6 +130,8 @@ struct ares_rail {
 	struct mutex lock;
 	struct regulator *vproc;
 	struct regulator *vsram;
+	int cur_vproc_uv;
+	int cur_vsram_uv;
 	const char *name;
 	struct ares_cluster *members[2];
 	unsigned int nr_members;
@@ -233,12 +235,20 @@ static int ares_set_rail_volt(struct ares_cpufreq_priv *priv,
 	int cur_vproc, cur_vsram, new_vsram, next_vproc, next_vsram;
 	int ret, retry = 16;
 
-	cur_vproc = regulator_get_voltage(rail->vproc);
-	if (cur_vproc < 0)
-		return cur_vproc;
-	cur_vsram = regulator_get_voltage(rail->vsram);
-	if (cur_vsram < 0)
-		return cur_vsram;
+	cur_vproc = rail->cur_vproc_uv;
+	cur_vsram = rail->cur_vsram_uv;
+	if (cur_vproc <= 0) {
+		cur_vproc = regulator_get_voltage(rail->vproc);
+		if (cur_vproc < 0)
+			return cur_vproc;
+		rail->cur_vproc_uv = cur_vproc;
+	}
+	if (cur_vsram <= 0) {
+		cur_vsram = regulator_get_voltage(rail->vsram);
+		if (cur_vsram < 0)
+			return cur_vsram;
+		rail->cur_vsram_uv = cur_vsram;
+	}
 
 	new_vproc = clamp(new_vproc, VPROC_MIN_UV, VPROC_MAX_UV);
 	new_vsram = clamp(new_vproc + VTRACK_MIN_DIFF_UV,
@@ -295,6 +305,8 @@ static int ares_set_rail_volt(struct ares_cpufreq_priv *priv,
 
 		cur_vproc = next_vproc;
 		cur_vsram = next_vsram;
+		rail->cur_vproc_uv = cur_vproc;
+		rail->cur_vsram_uv = cur_vsram;
 		if (--retry < 0) {
 			dev_err(priv->dev, "%s: voltage tracking overflow\n",
 				rail->name);
@@ -337,10 +349,16 @@ static int ares_cpufreq_target_index(struct cpufreq_policy *policy,
 
 	mutex_lock(&rail->lock);
 	cur_khz = ares_pll_get_khz(g_priv->apmixed, cl->pll_offsets[0]);
-	cur_vproc = regulator_get_voltage(rail->vproc);
-	if (cur_vproc < 0) {
-		ret = cur_vproc;
+	if (cur_khz == opp->freq_khz && cl->req_uv == opp->vproc_uv)
 		goto out;
+	cur_vproc = rail->cur_vproc_uv;
+	if (cur_vproc <= 0) {
+		cur_vproc = regulator_get_voltage(rail->vproc);
+		if (cur_vproc < 0) {
+			ret = cur_vproc;
+			goto out;
+		}
+		rail->cur_vproc_uv = cur_vproc;
 	}
 
 	new_rail_uv = opp->vproc_uv;
@@ -406,7 +424,11 @@ static int ares_cpufreq_init(struct cpufreq_policy *policy)
 
 	policy->driver_data = cl;
 	policy->freq_table = cl->freq_tbl;
-	policy->cpuinfo.transition_latency = 200000; /* 200 us */
+	/*
+	 * 2 ms transition latency prevents schedutil (sugov) from thrashing
+	 * PMIF regulator rails at 5 kHz and burning ~20% RT CPU.
+	 */
+	policy->cpuinfo.transition_latency = 2000000; /* 2 ms */
 	return 0;
 }
 
@@ -460,6 +482,8 @@ static int ares_init_rail(struct device *dev, struct ares_rail *rail,
 		regulator_disable(rail->vsram);
 		return ret;
 	}
+	rail->cur_vproc_uv = regulator_get_voltage(rail->vproc);
+	rail->cur_vsram_uv = regulator_get_voltage(rail->vsram);
 	return 0;
 }
 

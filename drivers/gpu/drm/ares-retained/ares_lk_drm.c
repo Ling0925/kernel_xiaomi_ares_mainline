@@ -7,6 +7,9 @@
 #include <linux/dma-direct.h>
 #include <linux/dma-mapping.h>
 #include <linux/iommu.h>
+#include <linux/kthread.h>
+#include <linux/sched.h>
+#include <linux/spinlock.h>
 #include <linux/clk.h>
 #include <linux/of_clk.h>
 #include <linux/of_address.h>
@@ -206,6 +209,16 @@ struct ares_lk_device {
 	struct drm_framebuffer *scanout_fb;
 	struct drm_framebuffer *pending_fb;
 	bool fault_module_pinned;
+	/* Async RT scanout worker so Panfrost/SF overlap with DSI transmission */
+	struct kthread_worker *scanout_worker;
+	struct kthread_work scanout_work;
+	spinlock_t scanout_lock;
+	struct drm_framebuffer *queued_fb;
+	u32 queued_addr;
+	u32 queued_pitch;
+	u32 queued_format;
+	bool queued_opaque;
+	bool queued_valid;
 
 	/* clocks */
 #if defined CONFIG_OF && defined CONFIG_COMMON_CLK
@@ -591,14 +604,84 @@ static void ares_latch_fault(struct ares_lk_device *sdev, int error)
 	}
 }
 
+static void ares_scanout_flush(struct ares_lk_device *sdev, bool drop_queued)
+{
+	struct drm_framebuffer *dropped = NULL;
+	unsigned long flags;
+
+	if (drop_queued) {
+		spin_lock_irqsave(&sdev->scanout_lock, flags);
+		if (sdev->queued_valid) {
+			dropped = sdev->queued_fb;
+			sdev->queued_fb = NULL;
+			sdev->queued_valid = false;
+		}
+		spin_unlock_irqrestore(&sdev->scanout_lock, flags);
+		if (dropped)
+			drm_framebuffer_put(dropped);
+	}
+	if (sdev->scanout_worker)
+		kthread_flush_work(&sdev->scanout_work);
+}
+
+static void ares_scanout_work_fn(struct kthread_work *work)
+{
+	struct ares_lk_device *sdev =
+		container_of(work, struct ares_lk_device, scanout_work);
+
+	for (;;) {
+		struct drm_framebuffer *fb = NULL;
+		u32 addr = 0, pitch = 0, format = 0;
+		bool opaque = true;
+		unsigned long flags;
+		int ret;
+
+		spin_lock_irqsave(&sdev->scanout_lock, flags);
+		if (sdev->queued_valid) {
+			fb = sdev->queued_fb;
+			addr = sdev->queued_addr;
+			pitch = sdev->queued_pitch;
+			format = sdev->queued_format;
+			opaque = sdev->queued_opaque;
+			sdev->queued_fb = NULL;
+			sdev->queued_valid = false;
+		}
+		spin_unlock_irqrestore(&sdev->scanout_lock, flags);
+
+		if (!fb)
+			break;
+
+		if (READ_ONCE(sdev->retained->fault)) {
+			drm_framebuffer_put(fb);
+			continue;
+		}
+
+		sdev->pending_fb = fb;
+		ret = ares_retained_scanout(sdev->retained, addr, pitch, format, opaque);
+		if (!ret) {
+			ares_release_scanout(sdev);
+			sdev->scanout_fb = sdev->pending_fb;
+			sdev->pending_fb = NULL;
+		} else {
+			ares_latch_fault(sdev, ret);
+			drm_err_once(&sdev->sysfb.dev,
+				     "retained DSI frame failed: %d; scanout stopped\n", ret);
+		}
+	}
+}
+
 static void ares_plane_update(struct drm_plane *plane, struct drm_atomic_state *state)
 {
 	struct ares_lk_device *sdev = container_of(plane->dev, struct ares_lk_device, sysfb.dev);
 	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
-	struct drm_crtc_state *new_crtc_state;
+	struct drm_crtc_state *old_crtc_state, *new_crtc_state;
+	struct drm_framebuffer *old_queued = NULL;
+	unsigned long flags;
+	bool need_sync;
 	u32 address, pitch;
 	int ret, idx;
 
+	old_crtc_state = drm_atomic_get_old_crtc_state(state, new_state->crtc);
 	new_crtc_state = drm_atomic_get_new_crtc_state(state, new_state->crtc);
 	if (!new_crtc_state->active)
 		return;
@@ -613,8 +696,6 @@ static void ares_plane_update(struct drm_plane *plane, struct drm_atomic_state *
 		ret = READ_ONCE(sdev->retained->fault);
 		goto failed;
 	}
-	drm_framebuffer_get(new_state->fb);
-	sdev->pending_fb = new_state->fb;
 	/*
 	 * Always ensure any GPU write fence on the scanout dma-buf has
 	 * signaled before OVL0 DMA begins, even if an explicit IN_FENCE_FD
@@ -630,11 +711,38 @@ static void ares_plane_update(struct drm_plane *plane, struct drm_atomic_state *
 					      false, msecs_to_jiffies(200));
 		}
 	}
-	ret = ares_retained_scanout(sdev->retained, address, pitch, new_state->fb->format->format, true);
-	if (!ret) {
-		ares_release_scanout(sdev);
-		sdev->scanout_fb = sdev->pending_fb;
-		sdev->pending_fb = NULL;
+
+	/*
+	 * Wake-up frame (!old_crtc_state->active) must finish synchronously
+	 * before ares_crtc_enable() sends SLPOUT/DISPON (requires fresh_frame).
+	 * Steady-state frames run asynchronously on the RT scanout worker so
+	 * Panfrost/SurfaceFlinger overlap with DSI scanout.
+	 */
+	need_sync = !old_crtc_state || !old_crtc_state->active || !sdev->scanout_worker;
+	drm_framebuffer_get(new_state->fb);
+	spin_lock_irqsave(&sdev->scanout_lock, flags);
+	if (sdev->queued_valid)
+		old_queued = sdev->queued_fb;
+	sdev->queued_fb = new_state->fb;
+	sdev->queued_addr = address;
+	sdev->queued_pitch = pitch;
+	sdev->queued_format = new_state->fb->format->format;
+	sdev->queued_opaque = true;
+	sdev->queued_valid = true;
+	spin_unlock_irqrestore(&sdev->scanout_lock, flags);
+
+	if (old_queued)
+		drm_framebuffer_put(old_queued);
+
+	if (sdev->scanout_worker) {
+		kthread_queue_work(sdev->scanout_worker, &sdev->scanout_work);
+		if (need_sync) {
+			kthread_flush_work(&sdev->scanout_work);
+			ret = READ_ONCE(sdev->retained->fault);
+		}
+	} else {
+		ares_scanout_work_fn(&sdev->scanout_work);
+		ret = READ_ONCE(sdev->retained->fault);
 	}
 failed:
 	if (ret) {
@@ -654,6 +762,7 @@ static void ares_plane_disable(struct drm_plane *plane, struct drm_atomic_state 
 		ares_cancel_frame_events(state, -ENODEV);
 		return;
 	}
+	ares_scanout_flush(sdev, true);
 	ret = ares_retained_restore(sdev->retained);
 	if (!ret)
 		ares_release_scanout(sdev);
@@ -717,6 +826,8 @@ static void ares_crtc_panel(struct drm_crtc *crtc, struct drm_atomic_state *stat
 		ares_cancel_frame_events(state, -ENODEV);
 		return;
 	}
+	if (!on)
+		ares_scanout_flush(sdev, true);
 	ret = ares_retained_panel(sdev->retained, on);
 	if (ret) {
 		ares_latch_fault(sdev, ret);
@@ -993,18 +1104,29 @@ static struct ares_lk_device *ares_lk_device_create(struct drm_driver *drv,
 	if (IS_ERR(sdev->retained))
 		return ERR_CAST(sdev->retained);
 	ares_retained_activate(&pdev->dev, sdev->retained);
-	/* Switch DSI link to official 820 Mbps (SSC disabled) + matching 0xC3 at boot */
-	(void)ares_retained_set_mipi_rate(sdev->retained, 820);
 	/*
-	 * Lower DISP clock from 546 MHz (disp_step0, requires 725-750mV VCORE)
-	 * to 416 MHz (disp_step1, univpll_d6) for DSC timing margin without
-	 * mmdvfs VCORE boosting, and apply stock 4.14 DSC/OVL1/RDMA hardening.
+	 * Keep LK's stock 60 Hz -> 488 Mbps pairing at boot (120 Hz mode
+	 * switches dynamically pair 820 Mbps) with SSC disabled, raise DISP
+	 * clock to stock disp_step0 (546 MHz, safe at live 750 mV VCORE), and
+	 * apply stock 4.14 DSC/OVL1/RDMA/SMI hardening.
 	 */
-	(void)ares_retained_set_disp_clk(sdev->retained, 7);
+	(void)ares_retained_set_mipi_rate(sdev->retained, 488);
+	(void)ares_retained_set_disp_clk(sdev->retained, 8);
 	ares_retained_apply_dsc_hardening(sdev->retained);
 	/* Clear boot-time sticky RDMA/OVL status bits so runtime underflows are exact */
 	writel(0, sdev->retained->rdma + 0x04);
 	writel(0, sdev->retained->ovl[0] + 0x08);
+
+	spin_lock_init(&sdev->scanout_lock);
+	kthread_init_work(&sdev->scanout_work, ares_scanout_work_fn);
+	sdev->scanout_worker = kthread_create_worker(0, "ares-scanout");
+	if (IS_ERR(sdev->scanout_worker)) {
+		drm_warn(dev, "ares-scanout worker create failed: %ld; using sync scanout\n",
+			 PTR_ERR(sdev->scanout_worker));
+		sdev->scanout_worker = NULL;
+	} else {
+		sched_set_fifo(sdev->scanout_worker->task);
+	}
 
 	/*
 	 * Modesetting
@@ -1166,6 +1288,11 @@ static void ares_lk_remove(struct platform_device *pdev)
 	struct drm_device *dev = &sdev->sysfb.dev;
 
 	drm_atomic_helper_shutdown(dev);
+	ares_scanout_flush(sdev, true);
+	if (sdev->scanout_worker) {
+		kthread_destroy_worker(sdev->scanout_worker);
+		sdev->scanout_worker = NULL;
+	}
 	drm_dev_unplug(dev);
 	if (sdev->scanout_fb || sdev->pending_fb)
 		drm_err(dev, "retained DMA buffers kept pinned after unplug; reboot to reclaim\n");
