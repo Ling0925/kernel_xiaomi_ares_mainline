@@ -336,7 +336,7 @@ static int sensor_i2c_probe_idx(struct i2c_client *client, unsigned int idx)
 	g_sensor_clients[idx] = client;
 	spin_unlock_irqrestore(&g_client_lock, flags);
 
-	dev_info(&client->dev, "bound camera sensor%u I2C bus %s (addr=0x%02x)\n",
+	dev_dbg(&client->dev, "bound camera sensor%u I2C bus %s (addr=0x%02x)\n",
 		 idx, dev_name(&client->adapter->dev), client->addr);
 	return 0;
 }

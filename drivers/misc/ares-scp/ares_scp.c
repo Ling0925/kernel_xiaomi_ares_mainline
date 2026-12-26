@@ -786,7 +786,7 @@ static int scp_legacy_handler(unsigned int chan_id, void *prdata,
 			memcpy(slot->pending[slot->pending_cnt].data,
 			       pkt_data, pkt_len);
 			slot->pending_cnt++;
-			pr_info("buffered early mpool pkt id=%u len=%u (cnt=%u)\n",
+			pr_debug("buffered early mpool pkt id=%u len=%u (cnt=%u)\n",
 				pkt_id, pkt_len, slot->pending_cnt);
 		}
 	}
@@ -820,7 +820,7 @@ enum scp_ipi_status scp_ipi_registration(enum ipi_id id,
 	spin_unlock_irqrestore(&mpool_lock, flags);
 
 	for (i = 0; i < replay_cnt; i++) {
-		pr_info("replaying buffered mpool pkt id=%d len=%u to %s\n",
+		pr_debug("replaying buffered mpool pkt id=%d len=%u to %s\n",
 			id, replay[i].len, name ? name : "?");
 		ipi_handler(id, replay[i].data, replay[i].len);
 	}
@@ -878,7 +878,7 @@ static void scp_ready_ws(struct work_struct *ws)
 
 	mutex_lock(&scp_A_notify_mutex);
 	WRITE_ONCE(scp_ready[SCP_A_ID], 1);
-	pr_info("SCP A is READY! Notifying consumers...\n");
+	pr_debug("SCP A is READY! Notifying consumers...\n");
 	blocking_notifier_call_chain(&scp_A_notifier_list, SCP_EVENT_READY, NULL);
 	mutex_unlock(&scp_A_notify_mutex);
 
@@ -890,7 +890,7 @@ static int scp_ready_ipi_handler(unsigned int id, void *prdata,
 {
 	u32 scp_image_size = *(u32 *)data;
 
-	pr_info("received IPI_IN_SCP_READY (chan=%u, image_size=0x%x, expected=0x%x)\n",
+	pr_debug("received IPI_IN_SCP_READY (chan=%u, image_size=0x%x, expected=0x%x)\n",
 		id, scp_image_size, scpreg.scp_tcmsize);
 	if (!READ_ONCE(scp_ready[SCP_A_ID]))
 		queue_work(scp_wq, &scp_ready_work);
@@ -995,7 +995,7 @@ static void scp_reset_ws(struct work_struct *ws)
 	writel(1, R_CORE0_SW_RSTN_CLR);
 	dsb(sy);
 	atomic_set(&scp_reset_in_progress, 0);
-	pr_info("SCP core0 reset released for auto-recovery\n");
+	pr_warn("SCP core0 reset released for auto-recovery\n");
 }
 
 static irqreturn_t scp_ipc_irq_handler(int irq, void *dev_id)
@@ -1101,7 +1101,7 @@ static int scp_setup_reserved_mem(void)
 		return -ENOMEM;
 	}
 
-	pr_info("scp_share phys=%pa size=%pa (SENS=%pa, ALS_CALI=%pa)\n",
+	pr_debug("scp_share phys=%pa size=%pa (SENS=%pa, ALS_CALI=%pa)\n",
 		&scp_mem_base_phys, &scp_mem_size,
 		&scp_reserve_mblock[SENS_MEM_ID].start_phys,
 		&scp_reserve_mblock[SENS_ALS_CALI_MEM_ID].start_phys);
@@ -1286,7 +1286,7 @@ static int ares_scp_probe(struct platform_device *pdev)
 			scp_ap_dram_virt = ioremap_wc(scp_region_info_copy.ap_dram_start,
 						      dram_map);
 		}
-		pr_info("WDT recovery armed: loader=0x%x+0x%x dram=0x%x+0x%x\n",
+		pr_debug("WDT recovery armed: loader=0x%x+0x%x dram=0x%x+0x%x\n",
 			scp_region_info_copy.ap_loader_start,
 			scp_region_info_copy.ap_loader_size,
 			scp_region_info_copy.ap_dram_start,
@@ -1300,7 +1300,7 @@ static int ares_scp_probe(struct platform_device *pdev)
 	writel((u32)scp_mem_size, DRAM_RESV_SIZE_REG);
 	dsb(sy);
 
-	pr_info("releasing SCP core0 reset (sram[0]=0x%08x, resv=%pa+%pa)...\n",
+	pr_debug("releasing SCP core0 reset (sram[0]=0x%08x, resv=%pa+%pa)...\n",
 		readl(scpreg.sram), &scp_mem_base_phys, &scp_mem_size);
 	writel(1, R_CORE0_SW_RSTN_CLR);
 	dsb(sy);

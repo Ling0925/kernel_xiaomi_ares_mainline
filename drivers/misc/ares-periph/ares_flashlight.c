@@ -769,7 +769,7 @@ static int ares_flashlight_probe(struct platform_device *pdev)
 	}
 
 	platform_set_drvdata(pdev, fl);
-	dev_info(dev, "probe ok (/dev/flashlight -> MT6360 dual FLED1+FLED2 %s, 20 duties 25..500mA/LED)\n",
+	dev_dbg(dev, "probe ok (/dev/flashlight -> MT6360 dual FLED1+FLED2 %s, 20 duties 25..500mA/LED)\n",
 		 fl->regmap ? "ready" : "deferred");
 	return 0;
 }

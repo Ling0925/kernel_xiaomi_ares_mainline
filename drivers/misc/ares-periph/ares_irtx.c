@@ -379,7 +379,7 @@ static int ares_irtx_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret, "misc_register(/dev/irtx)\n");
 
 	platform_set_drvdata(pdev, ir);
-	dev_info(dev, "probe ok (/dev/irtx, pwm_ch=%u invert=%u)\n",
+	dev_dbg(dev, "probe ok (/dev/irtx, pwm_ch=%u invert=%u)\n",
 		 ir->pwm_ch, ir->pwm_data_invert);
 	return 0;
 }

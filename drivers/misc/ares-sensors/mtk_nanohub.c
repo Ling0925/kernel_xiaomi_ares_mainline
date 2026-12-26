@@ -904,7 +904,7 @@ static int mtk_nanohub_server_dispatch_data(uint32_t *currWp)
 		return -5;
 	}
 	if (rp == wp) {
-		pr_err("FIFO empty\n");
+		pr_debug("FIFO empty\n");
 		return 0;
 	}
 	/*
@@ -982,7 +982,7 @@ static int mtk_nanohub_send_dram_info_to_hub(void)
 		break;
 	}
 	if (retry < total)
-		pr_notice("%s success\n", __func__);
+		pr_debug("%s success\n", __func__);
 	return SCP_SENSOR_HUB_SUCCESS;
 }
 
@@ -1040,7 +1040,7 @@ static int mtk_nanohub_send_timestamp_to_hub(void)
 		return 0;
 
 	if (READ_ONCE(rtc_compensation_suspend)) {
-		pr_err("rtc_compensation_suspend suspend,drop time sync\n");
+		pr_debug("rtc_compensation_suspend suspend,drop time sync\n");
 		return 0;
 	}
 
@@ -1098,10 +1098,10 @@ static bool mtk_nanohub_check_is_fusion_type(int sensor_type)
 static void mtk_nanohub_fusion_adjust_freq(bool any_on)
 {
 	if (any_on) {
-		pr_info("register fusion feature\n");
+		pr_debug("register fusion feature\n");
 		scp_register_feature(FUSION_FEATURE_ID);
 	} else {
-		pr_info("deregister fusion feature\n");
+		pr_debug("deregister fusion feature\n");
 		scp_deregister_feature(FUSION_FEATURE_ID);
 	}
 }
@@ -1150,7 +1150,7 @@ int mtk_nanohub_enable_to_hub(uint8_t sensor_id, int enabledisable)
 	mtk_nanohub_check_fusion_state(sensor_type);
     #endif
 	init_sensor_config_cmd(&cmd, sensor_type);
-	pr_err("sensor_id id %d, sensor_type:%d\n", sensor_id,sensor_type);
+	pr_debug("sensor_id id %d, sensor_type:%d\n", sensor_id,sensor_type);
 	if (atomic_read(&power_status) == SENSOR_POWER_UP) {
 		ret = nanohub_external_write((const uint8_t *)&cmd,
 			sizeof(struct ConfigCmd));
@@ -1872,7 +1872,7 @@ int mtk_nanohub_set_cmd_to_hub(uint8_t sensor_id,
 	case CUST_ACTION_GET_SENSOR_INFO:
 		if (req.set_cust_rsp.getInfo.action !=
 			CUST_ACTION_GET_SENSOR_INFO) {
-			pr_info("get_info failed!\n");
+			pr_debug("get_info failed!\n");
 			return -1;
 		}
 		memcpy((struct sensorInfo_t *)data,
@@ -1934,7 +1934,7 @@ static void mtk_nanohub_get_devinfo(void)
 		info.sensor_type = sensor;
 		if (mtk_nanohub_set_cmd_to_hub(id,
 				CUST_ACTION_GET_SENSOR_INFO, &hubinfo) < 0) {
-			pr_err("type(%d) not registered\n", sensor);
+			pr_debug("type(%d) not registered\n", sensor);
 			find_sensor = false;
 		} else {
 			find_sensor = true;
@@ -1960,7 +1960,7 @@ static void mtk_nanohub_restoring_config(void)
 	if (unlikely(!atomic_xchg(&device->cfg_data_after_reboot, 1)))
 		return;
 
-	pr_notice("restoring sensor config\n");
+	pr_debug("restoring sensor config\n");
 
 	length = sizeof(device->acc_config_data);
 	data = vzalloc(length);
@@ -2314,7 +2314,7 @@ static void cabc_backled_data_notification_work(struct work_struct *work)
 		backled_state_data[1] = device->cabc_backled_data;
 		backled_state_data[2] = 0;
 		backled_state_data[3] = 0;
-		pr_info("cabc_backlight_data_notification_work [%d, %d, %d, %d]\n",
+		pr_debug("cabc_backlight_data_notification_work [%d, %d, %d, %d]\n",
 			backled_state_data[0], backled_state_data[1],backled_state_data[2], backled_state_data[3]);
 
 		length = sizeof(backled_state_data);
@@ -2354,7 +2354,7 @@ static int mtk_nanohub_flush(struct hf_device *hfdev,
 {
 	if (sensor_type <= 0)
 		return 0;
-	pr_notice("%s [%d]\n", __func__, sensor_type);
+	pr_debug("%s [%d]\n", __func__, sensor_type);
 	return mtk_nanohub_flush_to_hub(type_to_id(sensor_type));
 }
 
@@ -2363,7 +2363,7 @@ static int mtk_nanohub_calibration(struct hf_device *hfdev,
 {
 	if (sensor_type <= 0)
 		return 0;
-	pr_notice("%s [%d]\n", __func__, sensor_type);
+	pr_debug("%s [%d]\n", __func__, sensor_type);
 	return mtk_nanohub_calibration_to_hub(type_to_id(sensor_type));
 }
 
@@ -2374,7 +2374,7 @@ static int mtk_nanohub_config(struct hf_device *hfdev,
 
 	if (sensor_type <= 0)
 		return 0;
-	pr_notice("%s [%d]\n", __func__, sensor_type);
+	pr_debug("%s [%d]\n", __func__, sensor_type);
 	switch (type_to_id(sensor_type)) {
 	case ID_ACCELEROMETER:
 		if (sizeof(device->acc_config_data) < length)
@@ -2419,7 +2419,7 @@ static int mtk_nanohub_config(struct hf_device *hfdev,
 			spin_lock(&config_data_lock);
 			memcpy(device->cct_channel_data, data, length);
 			spin_unlock(&config_data_lock);
-			printk("%s: =cct data==%d %d %d %d %d %d\n", __func__, data[0], data[1], data[2],
+			pr_debug("%s: =cct data==%d %d %d %d %d %d\n", __func__, data[0], data[1], data[2],
 					data[3], data[4], data[5]);
 		} else if (data[0] == PRODUCT_REGION) {
 			if (sizeof(device->product_region_data) < length)
@@ -2427,7 +2427,7 @@ static int mtk_nanohub_config(struct hf_device *hfdev,
 			spin_lock(&config_data_lock);
 			memcpy(device->product_region_data, data, length);
 			spin_unlock(&config_data_lock);
-			printk("%s: =product_region_data==%d %d\n", __func__, data[0], data[1]);
+			pr_debug("%s: =product_region_data==%d %d\n", __func__, data[0], data[1]);
 		}
 		break;
 #endif
@@ -2499,7 +2499,7 @@ static int mtk_nanohub_selftest(struct hf_device *hfdev,
 {
 	if (sensor_type <= 0)
 		return 0;
-	pr_notice("%s [%d]\n", __func__, sensor_type);
+	pr_debug("%s [%d]\n", __func__, sensor_type);
 	return mtk_nanohub_selftest_to_hub(type_to_id(sensor_type));
 }
 
@@ -2508,7 +2508,7 @@ static int mtk_nanohub_rawdata(struct hf_device *hfdev,
 {
 	if (sensor_type <= 0)
 		return 0;
-	pr_notice("%s [%d,%d]\n", __func__, sensor_type, en);
+	pr_debug("%s [%d,%d]\n", __func__, sensor_type, en);
 	return mtk_nanohub_enable_rawdata_to_hub(type_to_id(sensor_type), en);
 }
 
@@ -2611,7 +2611,7 @@ static int mtk_nanohub_custom_cmd(struct hf_device *hfdev,
 				spin_unlock(&config_data_lock);
 				break;
 			default:
-				pr_err("%s, als custom cali: unsupported cali type\n");
+				pr_err("%s, als custom cali: unsupported cali type\n", __func__);
 				break;
 			}
 #else
@@ -2632,7 +2632,7 @@ static int mtk_nanohub_custom_cmd(struct hf_device *hfdev,
 			memcpy(cust_cmd->data, device->cct_channel_data,
 					sizeof(device->cct_channel_data));
 			spin_unlock(&config_data_lock);
-			printk("%s: =cct data=%d %d %d %d %d\n", __func__, device->cct_channel_data[0], device->cct_channel_data[1], device->cct_channel_data[2],
+			pr_debug("%s: =cct data=%d %d %d %d %d\n", __func__, device->cct_channel_data[0], device->cct_channel_data[1], device->cct_channel_data[2],
 				device->cct_channel_data[3], device->cct_channel_data[4]);
 			break;
 #endif
@@ -2697,7 +2697,7 @@ static int mtk_nanohub_custom_cmd(struct hf_device *hfdev,
 			spin_unlock(&config_data_lock);
 			break;
 		default:
-			pr_notice("SensorType:%d not support CUST_CMD_CALI!\n",
+			pr_debug("SensorType:%d not support CUST_CMD_CALI!\n",
 				sensor_type);
 			break;
 		}
@@ -2763,14 +2763,14 @@ static int mtk_nanohub_custom_cmd(struct hf_device *hfdev,
 				spin_unlock(&config_data_lock);
 				break;
 			default:
-				pr_err("%s, als custom config: unsupported cali type\n");
+				pr_err("%s, als custom config: unsupported cali type\n", __func__);
 				break;
 			}
 #endif
 		break;
 		}
 	} else {
-		pr_notice("CUSTOM_CMD(%d) need implementation\n", cust_action);
+		pr_debug("CUSTOM_CMD(%d) need implementation\n", cust_action);
 		ret = -1;
 	}
 	return ret;
@@ -2947,7 +2947,7 @@ static int mtk_nanohub_report_to_manager(struct data_unit_t *data)
 		event.word[3] = data->data[3];
 		event.word[4] = data->data[4];
 		event.word[5] = data->data[5];
-		pr_notice("%s [%d] flush complete\n",
+		pr_debug("%s [%d] flush complete\n",
 					__func__, event.sensor_type);
 	} else if (data->flush_action == BIAS_ACTION) {
 		event.timestamp = data->time_stamp;
@@ -3019,7 +3019,7 @@ static int mtk_nanohub_report_to_manager(struct data_unit_t *data)
 			event.word[0] = data->data[0];
 			event.word[1] = data->data[1];
 #ifdef ALS_MULTI_CALI_SUPPORT
-		pr_notice("%s multi cali %d\n",
+		pr_debug("%s multi cali %d\n",
 					__func__, event.word[0]);
 			switch (event.word[0]) {
 			case 0:
@@ -3117,7 +3117,7 @@ static int mtk_nanohub_report_to_manager(struct data_unit_t *data)
 			event.word[3] = data->data[3];
 			event.word[4] = data->data[4];
 			event.word[5] = data->data[5];
-			pr_notice("%s CALI DATA  %d %d %d %d %d %d\n",
+			pr_debug("%s CALI DATA  %d %d %d %d %d %d\n",
 					__func__, event.word[0],event.word[1],event.word[2],event.word[3],event.word[4],event.word[5]);
 			break;
 		case ID_OIS:
@@ -3139,7 +3139,7 @@ static int mtk_nanohub_report_to_manager(struct data_unit_t *data)
 			event.word[3] = data->data[3];
 			event.word[4] = data->data[4];
 			event.word[5] = data->data[5];
-			printk("%s CALI DATA  %d %d %d %d %d %d\n",
+			pr_debug("%s CALI DATA  %d %d %d %d %d %d\n",
 					__func__, event.word[0],event.word[1],event.word[2],event.word[3],event.word[4],event.word[5]);
 			break;
 		}
@@ -3440,7 +3440,7 @@ static int mtk_nanohub_probe(struct platform_device *pdev)
 		goto exit_attr;
 	}
 
-	pr_info("init done, data_unit_t:%d, SCP_SENSOR_HUB_DATA:%d\n",
+	pr_debug("init done, data_unit_t:%d, SCP_SENSOR_HUB_DATA:%d\n",
 		(int)sizeof(struct data_unit_t),
 		(int)sizeof(union SCP_SENSOR_HUB_DATA));
 	BUG_ON(sizeof(struct data_unit_t) != SENSOR_DATA_SIZE

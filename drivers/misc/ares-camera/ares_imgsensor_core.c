@@ -102,7 +102,7 @@ static int sensor_hw_open(struct ares_sensor_inst *s)
 					s->list_entry->name, ARES_PWR_OFF);
 	} else {
 		s->is_open = true;
-		pr_info("ares-imgsensor: cam%d (%s) open ok (pwr=%lldms init=%lldms)\n",
+		pr_debug("ares-imgsensor: cam%d (%s) open ok (pwr=%lldms init=%lldms)\n",
 			s->idx, s->list_entry->name,
 			ktime_ms_delta(t1, t0), ktime_ms_delta(t2, t1));
 	}
@@ -129,7 +129,7 @@ static int sensor_hw_close(struct ares_sensor_inst *s)
 	ares_imgsensor_hw_power(&g_imgsensor.hw, s->idx,
 				s->list_entry->name, ARES_PWR_OFF);
 	t2 = ktime_get();
-	pr_info("ares-imgsensor: cam%d (%s) close ok (close=%lldms pwr_off=%lldms)\n",
+	pr_debug("ares-imgsensor: cam%d (%s) close ok (close=%lldms pwr_off=%lldms)\n",
 		s->idx, s->list_entry->name,
 		ktime_ms_delta(t1, t0), ktime_ms_delta(t2, t1));
 	return ret;
@@ -222,7 +222,7 @@ static int sensor_check_is_alive(struct ares_sensor_inst *s)
 	if (ret != ERROR_NONE || sensor_id == 0 || sensor_id == 0xffffffff)
 		return -EIO;
 
-	pr_info("ares-imgsensor: cam%d alive: %s (ID=0x%x)\n",
+	pr_debug("ares-imgsensor: cam%d alive: %s (ID=0x%x)\n",
 		s->idx, s->list_entry->name, sensor_id);
 	return 0;
 }
@@ -844,7 +844,7 @@ static int imgsensor_probe(struct platform_device *pdev)
 	g_imgsensor.proc_info = proc_create("driver/camera_info", 0444,
 					    NULL, &camera_info_proc_ops);
 
-	dev_info(&pdev->dev,
+	dev_dbg(&pdev->dev,
 		 "ares-imgsensor ready (/dev/%s, 4 sensors: ov64b40/ov16a1q/gc02m1/imx355)\n",
 		 ARES_IMGSENSOR_DEV_NAME);
 	return 0;

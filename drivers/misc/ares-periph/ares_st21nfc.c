@@ -454,7 +454,7 @@ static int ares_st21nfc_probe(struct i2c_client *client)
 		dev_warn(dev, "sysfs group add failed: %d\n", ret);
 
 	device_init_wakeup(dev, true);
-	dev_info(dev, "probe ok (/dev/st21nfc, addr=0x%02x irq=%d gpio_irq=%d gpio_rst=%d)\n",
+	dev_dbg(dev, "probe ok (/dev/st21nfc, addr=0x%02x irq=%d gpio_irq=%d gpio_rst=%d)\n",
 		 client->addr, st->irq, gpio_irq, gpio_rst);
 	return 0;
 }

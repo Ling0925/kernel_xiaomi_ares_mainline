@@ -448,14 +448,14 @@ static int ares_eeprom_probe(struct i2c_client *client)
 	if (index == 4 && !g_eeproms[1].present) {
 		if (eeprom_register_slot_locked(1, client, &edev->lock) == 0) {
 			edev->alias_idx = 1;
-			dev_info(&client->dev,
+			dev_dbg(&client->dev,
 				 "aliased read-only /dev/camera_eeprom1 -> camera_eeprom4 (addr=0x%02x)\n",
 				 client->addr);
 		}
 	}
 	mutex_unlock(&g_cal_lock);
 
-	dev_info(&client->dev, "registered read-only /dev/camera_eeprom%u (addr=0x%02x)\n",
+	dev_dbg(&client->dev, "registered read-only /dev/camera_eeprom%u (addr=0x%02x)\n",
 		 index, client->addr);
 	return 0;
 }

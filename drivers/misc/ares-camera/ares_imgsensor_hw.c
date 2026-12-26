@@ -236,12 +236,12 @@ static struct regulator *ares_get_reg(struct device *dev, const char *prop,
 	if (fallback) {
 		fb = devm_regulator_get_optional(dev, fallback);
 		if (!IS_ERR(fb)) {
-			dev_info(dev, "%s: resolved via regulator '%s' (dt=%ld)\n",
+			dev_dbg(dev, "%s: resolved via regulator '%s' (dt=%ld)\n",
 				 prop, fallback, err);
 			return fb;
 		}
 		if (PTR_ERR(fb) == -EPROBE_DEFER) {
-			dev_info(dev, "%s: deferring on fallback '%s'\n",
+			dev_dbg(dev, "%s: deferring on fallback '%s'\n",
 				 prop, fallback);
 			return fb;
 		}
@@ -253,7 +253,7 @@ static struct regulator *ares_get_reg(struct device *dev, const char *prop,
 				 prop, fallback ? fallback : "none");
 			return NULL;
 		}
-		dev_info(dev, "%s: deferring probe (waiting for supplier)\n", prop);
+		dev_dbg(dev, "%s: deferring probe (waiting for supplier)\n", prop);
 		return r;
 	}
 
@@ -303,7 +303,7 @@ int ares_imgsensor_hw_init(struct ares_imgsensor_hw *hw,
 		/* Put MCLK pin in safe low state initially */
 		ares_hw_apply_pin(hw, i, ARES_PIN_MCLK, 0);
 
-		dev_info(dev, "cam%d (%s): avdd=%c dvdd=%c dovdd=%c\n",
+		dev_dbg(dev, "cam%d (%s): avdd=%c dvdd=%c dovdd=%c\n",
 			 i, hw->enable_sensor[i] ? hw->enable_sensor[i] : "any",
 			 hw->reg_avdd[i] ? 'Y' : '-',
 			 hw->reg_dvdd[i] ? 'Y' : '-',
@@ -386,7 +386,7 @@ void ares_imgsensor_hw_dump(struct ares_imgsensor_hw *hw)
 	int i;
 
 	for (i = 0; i < ARES_SENSOR_COUNT; i++) {
-		pr_info("ares-imgsensor: cam%d avdd_cnt=%d dvdd_cnt=%d dovdd_cnt=%d\n",
+		pr_warn("ares-imgsensor: cam%d avdd_cnt=%d dvdd_cnt=%d dovdd_cnt=%d\n",
 			i, hw->reg_avdd_cnt[i], hw->reg_dvdd_cnt[i],
 			hw->reg_dovdd_cnt[i]);
 	}

@@ -491,7 +491,7 @@ static int gamekey_probe(struct platform_device *pdev)
 	if (core->poll_mode)
 		schedule_delayed_work(&core->poll_work, msecs_to_jiffies(20));
 
-	pr_info("probe ok (%s mode, debounce=%ums, L H:%d K:%d, R H:%d K:%d)\n",
+	pr_debug("probe ok (%s mode, debounce=%ums, L H:%d K:%d, R H:%d K:%d)\n",
 		core->poll_mode ? "poll" : "irq", core->hw.debounce_time,
 		core->sts[HALL_LEFT], core->sts[GAMEKEY_LEFT],
 		core->sts[HALL_RIGHT], core->sts[GAMEKEY_RIGHT]);

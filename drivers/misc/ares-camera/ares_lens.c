@@ -402,7 +402,7 @@ static int lens_i2c_probe(struct i2c_client *client)
 	mutex_lock(&g_lens.lock);
 	g_lens.client = client;
 	mutex_unlock(&g_lens.lock);
-	dev_info(&client->dev, "MAINAF I2C client bound (addr=0x%02x)\n",
+	dev_dbg(&client->dev, "MAINAF I2C client bound (addr=0x%02x)\n",
 		 client->addr);
 	return 0;
 }
@@ -467,7 +467,7 @@ static int lens_plat_probe(struct platform_device *pdev)
 		goto err_class;
 	}
 
-	dev_info(&pdev->dev, "ares-lens ready (/dev/%s)\n", AF_DEV_NAME);
+	dev_dbg(&pdev->dev, "ares-lens ready (/dev/%s)\n", AF_DEV_NAME);
 	return 0;
 
 err_class:

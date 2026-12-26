@@ -405,7 +405,7 @@ static int wl2866d_register_ldos(struct wl2866d_chip *chip)
 			of_node_put(child);
 			return ret;
 		}
-		dev_info(dev, "registered %s (offset=%u%s)\n", unique_name, offset,
+		dev_dbg(dev, "registered %s (offset=%u%s)\n", unique_name, offset,
 			 ldo->protect_display_rail ? ", AMOLED-protected" : "");
 	}
 
@@ -442,7 +442,7 @@ static int wl2866d_probe(struct i2c_client *client)
 			chip->index, ret);
 		return ret;
 	}
-	dev_info(&client->dev, "wl2866d%u detected (PID=0x%02x) on %s\n",
+	dev_dbg(&client->dev, "wl2866d%u detected (PID=0x%02x) on %s\n",
 		 chip->index, chip_id, dev_name(&client->adapter->dev));
 
 	/*

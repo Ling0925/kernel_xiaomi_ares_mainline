@@ -565,7 +565,7 @@ static int seninf_probe(struct platform_device *pdev)
 	if (misc_register(&seninf_n3d_misc))
 		dev_warn(&pdev->dev, "failed to register /dev/seninf_n3d\n");
 
-	dev_info(&pdev->dev, "ares-seninf ready (/dev/%s, REG=0x%lx ANA=0x%lx)\n",
+	dev_dbg(&pdev->dev, "ares-seninf ready (/dev/%s, REG=0x%lx ANA=0x%lx)\n",
 		 SENINF_DEV_NAME, SENINF_MAP_BASE_REG, SENINF_MAP_BASE_ANA);
 	return 0;
 
