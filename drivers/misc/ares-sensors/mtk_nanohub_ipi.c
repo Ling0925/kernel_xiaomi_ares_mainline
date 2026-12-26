@@ -63,13 +63,19 @@ static int ipi_txrx_bufs(struct ipi_transfer *t)
 	do {
 		status = scp_ipi_send(IPI_SENSOR,
 			(unsigned char *)hw->tx, hw->tx_len, 0, SCP_A_ID);
-		if (status == SCP_IPI_ERROR) {
-			pr_err("scp_ipi_send fail\n");
+		if (status != SCP_IPI_DONE && status != SCP_IPI_BUSY) {
+			spin_lock_irqsave(&hw_transfer_lock, flags);
+			hw->context = NULL;
+			spin_unlock_irqrestore(&hw_transfer_lock, flags);
+			pr_err_ratelimited("scp_ipi_send fail (%d)\n", status);
 			return -1;
 		}
 		if (status == SCP_IPI_BUSY) {
 			if (retry++ == 1000) {
-				pr_err("retry fail\n");
+				spin_lock_irqsave(&hw_transfer_lock, flags);
+				hw->context = NULL;
+				spin_unlock_irqrestore(&hw_transfer_lock, flags);
+				pr_err_ratelimited("retry fail\n");
 				return -1;
 			}
 			if (retry % 100 == 0)

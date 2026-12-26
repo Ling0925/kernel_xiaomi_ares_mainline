@@ -1036,6 +1036,9 @@ static int mtk_nanohub_send_timestamp_to_hub(void)
 	int err = 0;
 	struct mtk_nanohub_device *device = mtk_nanohub_dev;
 
+	if (atomic_read(&power_status) != SENSOR_POWER_UP)
+		return 0;
+
 	if (READ_ONCE(rtc_compensation_suspend)) {
 		pr_err("rtc_compensation_suspend suspend,drop time sync\n");
 		return 0;
@@ -1183,6 +1186,8 @@ int mtk_nanohub_batch_to_hub(uint8_t sensor_id,
 	if (samplingPeriodNs > 0 &&
 		sensor_state[sensor_type].rate != SENSOR_RATE_ONCHANGE &&
 		sensor_state[sensor_type].rate != SENSOR_RATE_ONESHOT) {
+		if (samplingPeriodNs < 2500000LL)
+			samplingPeriodNs = 2500000LL;
 		rate = div64_u64(rate, samplingPeriodNs);
 		sensor_state[sensor_type].rate = rate;
 	}

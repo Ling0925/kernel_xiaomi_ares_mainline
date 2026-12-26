@@ -30,8 +30,10 @@
 /* ---------------- Hardware Registers (MT6885/MT6893) ---------------- */
 #define SCP_MBOX_TOTAL		5
 #define MBOX_SLOT_SIZE		4
-#define SCP_AWAKE_TIMEOUT	100000
-#define SCP_IPI_LEGACY_WAIT	2000 /* ms cap */
+#define SCP_AWAKE_TIMEOUT	200  /* 200 * 10us = 2ms hard cap (healthy ack <50us) */
+#define SCP_IPI_LEGACY_WAIT	200  /* ms cap (sleepable usleep_range loop) */
+#define SCP_RESET_MAX_COUNT	5
+#define SCP_REGION_INFO_OFFSET	0x4
 
 #define SCP_SEMAPHORE		(scpreg.cfg + 0x0018)
 #define SCP_SCP2SPM_VOL_LV	(scpreg.cfg + 0x0020)
@@ -63,8 +65,10 @@
 #define R_CORE1_MON_SP		(scpreg.cfg_core1 + 0x0088)
 
 #define B_WDT_IRQ		BIT(0)
+#define B_CORE_HALT		BIT(1)
 #define V_INSTANT_WDT		0x80000000U
 #define CORE_RDY_TO_REBOOT	0x34U
+#define CORE_REBOOT_OK		0x1U
 
 /* infracfg_ao (0x10001000) */
 #define INFRACFG_AO_PHYS	0x10001000UL
@@ -223,6 +227,22 @@ struct scp_reserve_mblock {
 	phys_addr_t size;
 };
 
+struct scp_region_info_st {
+	u32 ap_loader_start;
+	u32 ap_loader_size;
+	u32 ap_firmware_start;
+	u32 ap_firmware_size;
+	u32 ap_dram_start;
+	u32 ap_dram_size;
+	u32 ap_dram_backup_start;
+	u32 struct_size;
+	u32 scp_log_thru_ap_uart;
+	u32 TaskContext_ptr;
+	u32 scpctl;
+	u32 regdump_start;
+	u32 regdump_size;
+};
+
 /* Buffer for mpool packets arriving before consumer registers (e.g. SCP_INIT_DONE) */
 #define MPOOL_PENDING_MAX	4
 #define MPOOL_PKT_MAX_LEN	(PIN_IN_SIZE_SCP_MPOOL * MBOX_SLOT_SIZE)
@@ -313,6 +333,12 @@ static BLOCKING_NOTIFIER_HEAD(scp_A_notifier_list);
 
 static struct workqueue_struct *scp_wq;
 static struct work_struct scp_ready_work;
+static struct work_struct scp_reset_work;
+static atomic_t scp_reset_in_progress = ATOMIC_INIT(0);
+static int scp_reset_budget = SCP_RESET_MAX_COUNT;
+static struct scp_region_info_st scp_region_info_copy;
+static void __iomem *scp_loader_virt;
+static void __iomem *scp_ap_dram_virt;
 
 static struct scp_mpool_slot mpool[SCP_NR_IPI - IPI_MPOOL - 1];
 static u8 msg_mpool_0[PIN_IN_SIZE_SCP_MPOOL * MBOX_SLOT_SIZE];
@@ -347,6 +373,16 @@ static void mtk_memcpy_from_tinysys(void *dest, const void __iomem *src, int siz
 		t[i] = readl_relaxed(&s[i]);
 }
 
+static void mtk_iomem_copy32(void __iomem *dest, const void __iomem *src, size_t size)
+{
+	size_t i, words = (size + 3) >> 2;
+	u32 __iomem *t = dest;
+	const u32 __iomem *s = src;
+
+	for (i = 0; i < words; i++)
+		writel_relaxed(readl_relaxed(&s[i]), &t[i]);
+}
+
 static unsigned long scp_resource_req(unsigned int req_type)
 {
 	struct arm_smccc_res res;
@@ -371,12 +407,17 @@ int scp_awake_lock(void *_scp_id)
 	unsigned long flags;
 	int count = 0;
 	int ret = -1;
+	bool trigger_reset = false;
 	u32 tmp;
 
 	if (scp_id >= SCP_CORE_TOTAL || !is_scp_ready(scp_id))
 		return -1;
 
 	spin_lock_irqsave(&scp_awake_spinlock, flags);
+	if (!READ_ONCE(scp_ready[scp_id])) {
+		spin_unlock_irqrestore(&scp_awake_spinlock, flags);
+		return -1;
+	}
 	if (scp_awake_counts[scp_id] > 0) {
 		scp_awake_counts[scp_id]++;
 		spin_unlock_irqrestore(&scp_awake_spinlock, flags);
@@ -384,7 +425,9 @@ int scp_awake_lock(void *_scp_id)
 	}
 
 	writel(0xA0 | (1U << AP_AWAKE_LOCK), INFRA_IRQ_SET);
-	while (++count != SCP_AWAKE_TIMEOUT) {
+	while (++count <= SCP_AWAKE_TIMEOUT) {
+		if (!READ_ONCE(scp_ready[scp_id]))
+			break;
 		tmp = readl(INFRA_IRQ_SET);
 		if ((tmp & 0xf0) != 0xA0)
 			break;
@@ -396,13 +439,24 @@ int scp_awake_lock(void *_scp_id)
 	}
 	writel(0xA0 | (1U << AP_AWAKE_LOCK), INFRA_IRQ_CLEAR);
 
-	if (ret == 0)
+	if (ret == 0) {
 		scp_awake_counts[scp_id]++;
-	else
-		pr_warn_ratelimited("scp_awake_lock timeout (INFRA_IRQ_SET=0x%x)\n",
-				    readl(INFRA_IRQ_SET));
+	} else if (READ_ONCE(scp_ready[scp_id])) {
+		WRITE_ONCE(scp_ready[scp_id], 0);
+		trigger_reset = true;
+	}
 
 	spin_unlock_irqrestore(&scp_awake_spinlock, flags);
+
+	if (trigger_reset) {
+		pr_warn_ratelimited("scp_awake_lock timeout (INFRA_IRQ_SET=0x%x c0_pc=0x%x st=0x%x) - scheduling recovery\n",
+				    readl(INFRA_IRQ_SET),
+				    scpreg.cfg_core0 ? readl(R_CORE0_MON_PC) : 0,
+				    scpreg.cfg_core0 ? readl(R_CORE0_STATUS) : 0);
+		if (scp_wq && !atomic_cmpxchg(&scp_reset_in_progress, 0, 1))
+			queue_work(scp_wq, &scp_reset_work);
+	}
+
 	return ret;
 }
 EXPORT_SYMBOL_GPL(scp_awake_lock);
@@ -419,6 +473,12 @@ int scp_awake_unlock(void *_scp_id)
 		return -1;
 
 	spin_lock_irqsave(&scp_awake_spinlock, flags);
+	if (!READ_ONCE(scp_ready[scp_id])) {
+		if (scp_awake_counts[scp_id] > 0)
+			scp_awake_counts[scp_id]--;
+		spin_unlock_irqrestore(&scp_awake_spinlock, flags);
+		return -1;
+	}
 	if (scp_awake_counts[scp_id] > 1) {
 		scp_awake_counts[scp_id]--;
 		spin_unlock_irqrestore(&scp_awake_spinlock, flags);
@@ -426,7 +486,9 @@ int scp_awake_unlock(void *_scp_id)
 	}
 
 	writel(0xA0 | (1U << AP_AWAKE_UNLOCK), INFRA_IRQ_SET);
-	while (++count != SCP_AWAKE_TIMEOUT) {
+	while (++count <= SCP_AWAKE_TIMEOUT) {
+		if (!READ_ONCE(scp_ready[scp_id]))
+			break;
 		tmp = readl(INFRA_IRQ_SET);
 		if ((tmp & 0xf0) != 0xA0)
 			break;
@@ -438,10 +500,14 @@ int scp_awake_unlock(void *_scp_id)
 	}
 	writel(0xA0 | (1U << AP_AWAKE_UNLOCK), INFRA_IRQ_CLEAR);
 
-	if (ret == 0 && scp_awake_counts[scp_id] > 0)
+	if (scp_awake_counts[scp_id] > 0)
 		scp_awake_counts[scp_id]--;
 
 	spin_unlock_irqrestore(&scp_awake_spinlock, flags);
+
+	if (ret != 0)
+		pr_warn_ratelimited("scp_awake_unlock timeout (INFRA_IRQ_SET=0x%x)\n",
+				    readl(INFRA_IRQ_SET));
 	return ret;
 }
 EXPORT_SYMBOL_GPL(scp_awake_unlock);
@@ -664,6 +730,8 @@ static int ares_ipi_send_chan(unsigned int chan_id, void *data,
 
 	if (!ipi_inited || chan_id >= SCP_IPI_COUNT)
 		return SCP_IPI_ERROR;
+	if (!is_scp_ready(SCP_A_ID))
+		return SCP_IPI_NOT_READY;
 	pin = chan_send_tbl[chan_id];
 	if (!pin)
 		return SCP_IPI_ERROR;
@@ -672,15 +740,19 @@ static int ares_ipi_send_chan(unsigned int chan_id, void *data,
 	if (len_slots > pin->msg_size)
 		return SCP_IPI_ERROR;
 
-	scp_awake_lock((void *)(uintptr_t)SCP_A_ID);
+	if (scp_awake_lock((void *)(uintptr_t)SCP_A_ID) != 0)
+		return SCP_IPI_NOT_READY;
 
 	mutex_lock(&pin->mutex_send);
 	deadline = cpu_clock(0) + (u64)timeout_ms * 1000000ULL;
 	ret = ares_mbox_trysend(pin, data, len_slots);
-	while (ret == SCP_IPI_BUSY && cpu_clock(0) < deadline) {
-		udelay(10);
+	while (ret == SCP_IPI_BUSY && is_scp_ready(SCP_A_ID) &&
+	       cpu_clock(0) < deadline) {
+		usleep_range(50, 100);
 		ret = ares_mbox_trysend(pin, data, len_slots);
 	}
+	if (!is_scp_ready(SCP_A_ID) && ret == SCP_IPI_BUSY)
+		ret = SCP_IPI_NOT_READY;
 	mutex_unlock(&pin->mutex_send);
 
 	scp_awake_unlock((void *)(uintptr_t)SCP_A_ID);
@@ -834,12 +906,105 @@ static int scp_err_info_handler(unsigned int id, void *prdata,
 	return 0;
 }
 
+static void scp_reset_ws(struct work_struct *ws)
+{
+	unsigned long flags;
+	int i, wait_ms;
+
+	mutex_lock(&scp_A_notify_mutex);
+	WRITE_ONCE(scp_ready[SCP_A_ID], 0);
+	pr_warn("SCP A stopped; notifying consumers (SCP_EVENT_STOP)\n");
+	blocking_notifier_call_chain(&scp_A_notifier_list, SCP_EVENT_STOP, NULL);
+	mutex_unlock(&scp_A_notify_mutex);
+
+	if (!scp_loader_virt || scp_reset_budget <= 0) {
+		writel(1, R_CORE0_SW_RSTN_SET);
+		writel(1, R_CORE1_SW_RSTN_SET);
+		dsb(sy);
+		spin_lock_irqsave(&scp_awake_spinlock, flags);
+		scp_awake_counts[SCP_A_ID] = 0;
+		spin_unlock_irqrestore(&scp_awake_spinlock, flags);
+		writel(0xA0 | BIT(AP_AWAKE_LOCK) | BIT(AP_AWAKE_UNLOCK),
+		       INFRA_IRQ_CLEAR);
+		pr_err("SCP auto-recovery unavailable (loader=%d budget=%d); SCP held in reset\n",
+		       !!scp_loader_virt, scp_reset_budget);
+		return;
+	}
+
+	scp_reset_budget--;
+	pr_warn("starting SCP WDT auto-recovery (remaining budget=%d)...\n",
+		scp_reset_budget);
+
+	scp_resource_req(SCP_REQ_26M);
+
+	/* Give halted cores up to 100ms to park in WFI without busy-waiting */
+	for (wait_ms = 0; wait_ms < 100; wait_ms += 10) {
+		if ((readl(R_CORE0_STATUS) & B_CORE_HALT) &&
+		    (readl(R_CORE1_STATUS) & B_CORE_HALT))
+			break;
+		msleep(10);
+	}
+
+	writel(1, R_CORE0_SW_RSTN_SET);
+	writel(1, R_CORE1_SW_RSTN_SET);
+	writel(CORE_REBOOT_OK, SCP_GPR_CORE0_REBOOT);
+	writel(CORE_REBOOT_OK, SCP_GPR_CORE1_REBOOT);
+	dsb(sy);
+
+	/* Clear any pending WDT/mailbox/SPM interrupts before reload */
+	writel(B_WDT_IRQ, R_CORE0_WDT_IRQ);
+	writel(B_WDT_IRQ, R_CORE1_WDT_IRQ);
+	if (scpreg.cfg)
+		writel(0xff, SCP_TO_SPM_REG);
+	for (i = 0; i < SCP_MBOX_TOTAL; i++) {
+		if (scp_mbox_info[i].clr_irq_reg)
+			writel(0xffffffffU, scp_mbox_info[i].clr_irq_reg);
+	}
+
+	/* Reload pristine SCP TCM loader + region_info + DRAM backup (4.14 parity) */
+	memset_io(scpreg.sram, 0, scpreg.total_tcmsize);
+	mtk_iomem_copy32(scpreg.sram, scp_loader_virt,
+			 scp_region_info_copy.ap_loader_size);
+	mtk_memcpy_to_tinysys(scpreg.sram + SCP_REGION_INFO_OFFSET,
+			      &scp_region_info_copy,
+			      sizeof(scp_region_info_copy));
+	if (scp_ap_dram_virt && scp_region_info_copy.ap_dram_size > 0) {
+		size_t stride = ALIGN(scp_region_info_copy.ap_dram_size, 1024) * 2;
+
+		memset_io(scp_ap_dram_virt, 0, stride);
+		mtk_iomem_copy32(scp_ap_dram_virt, scp_ap_dram_virt + stride,
+				 scp_region_info_copy.ap_dram_size);
+	}
+
+	spin_lock_irqsave(&scp_awake_spinlock, flags);
+	scp_awake_counts[SCP_A_ID] = 0;
+	spin_unlock_irqrestore(&scp_awake_spinlock, flags);
+	writel(0xA0 | BIT(AP_AWAKE_LOCK) | BIT(AP_AWAKE_UNLOCK),
+	       INFRA_IRQ_CLEAR);
+
+	spin_lock_irqsave(&mpool_lock, flags);
+	for (i = 0; i < ARRAY_SIZE(mpool); i++)
+		mpool[i].pending_cnt = 0;
+	spin_unlock_irqrestore(&mpool_lock, flags);
+
+	writel(0x0010, SCP_SCP2SPM_VOL_LV);
+	writel((u32)scp_mem_base_phys, DRAM_RESV_ADDR_REG);
+	writel((u32)scp_mem_size, DRAM_RESV_SIZE_REG);
+	dsb(sy);
+
+	writel(1, R_CORE0_SW_RSTN_CLR);
+	dsb(sy);
+	atomic_set(&scp_reset_in_progress, 0);
+	pr_info("SCP core0 reset released for auto-recovery\n");
+}
+
 static irqreturn_t scp_ipc_irq_handler(int irq, void *dev_id)
 {
 	u32 reg0 = readl(R_CORE0_WDT_IRQ);
 	u32 reg1 = readl(R_CORE1_WDT_IRQ);
 
 	if (reg0 | reg1) {
+		WRITE_ONCE(scp_ready[SCP_A_ID], 0);
 		pr_err("SCP WDT IRQ! core0=0x%x (pc=0x%x lr=0x%x sp=0x%x st=0x%x) core1=0x%x (pc=0x%x)\n",
 		       reg0, readl(R_CORE0_MON_PC), readl(R_CORE0_MON_LR),
 		       readl(R_CORE0_MON_SP), readl(R_CORE0_STATUS),
@@ -848,6 +1013,8 @@ static irqreturn_t scp_ipc_irq_handler(int irq, void *dev_id)
 			writel(B_WDT_IRQ, R_CORE0_WDT_IRQ);
 		if (reg1)
 			writel(B_WDT_IRQ, R_CORE1_WDT_IRQ);
+		if (scp_wq && !atomic_cmpxchg(&scp_reset_in_progress, 0, 1))
+			queue_work(scp_wq, &scp_reset_work);
 	}
 	return IRQ_HANDLED;
 }
@@ -1046,6 +1213,7 @@ static int ares_scp_probe(struct platform_device *pdev)
 	if (!scp_wq)
 		return -ENOMEM;
 	INIT_WORK(&scp_ready_work, scp_ready_ws);
+	INIT_WORK(&scp_reset_work, scp_reset_ws);
 
 	ipi_inited = true;
 
@@ -1099,6 +1267,32 @@ static int ares_scp_probe(struct platform_device *pdev)
 		device_create_file(scp_misc_dev.this_device, &dev_attr_scp_A_reg_status);
 	}
 
+	/* Snapshot LK-populated scp_region_info before releasing reset for WDT auto-recovery */
+	mtk_memcpy_from_tinysys(&scp_region_info_copy,
+				scpreg.sram + SCP_REGION_INFO_OFFSET,
+				sizeof(scp_region_info_copy));
+	if (scp_region_info_copy.ap_loader_start >= 0x40000000U &&
+	    scp_region_info_copy.ap_loader_start < 0xf0000000U &&
+	    scp_region_info_copy.ap_loader_size >= 0x100U &&
+	    scp_region_info_copy.ap_loader_size <= scpreg.total_tcmsize) {
+		scp_loader_virt = ioremap_wc(scp_region_info_copy.ap_loader_start,
+					     scp_region_info_copy.ap_loader_size);
+		if (scp_region_info_copy.ap_dram_start >= 0x40000000U &&
+		    scp_region_info_copy.ap_dram_start < 0xf0000000U &&
+		    scp_region_info_copy.ap_dram_size > 0 &&
+		    scp_region_info_copy.ap_dram_size <= 0x400000U) {
+			size_t dram_map = ALIGN(scp_region_info_copy.ap_dram_size, 1024) * 4;
+
+			scp_ap_dram_virt = ioremap_wc(scp_region_info_copy.ap_dram_start,
+						      dram_map);
+		}
+		pr_info("WDT recovery armed: loader=0x%x+0x%x dram=0x%x+0x%x\n",
+			scp_region_info_copy.ap_loader_start,
+			scp_region_info_copy.ap_loader_size,
+			scp_region_info_copy.ap_dram_start,
+			scp_region_info_copy.ap_dram_size);
+	}
+
 	/* Keep 26M during SCP boot, tell SCP its shared DRAM window, and release core0 reset */
 	scp_resource_req(SCP_REQ_26M);
 	writel(0x0010, SCP_SCP2SPM_VOL_LV);
@@ -1116,6 +1310,7 @@ static int ares_scp_probe(struct platform_device *pdev)
 
 static void ares_scp_remove(struct platform_device *pdev)
 {
+	WRITE_ONCE(scp_ready[SCP_A_ID], 0);
 	if (scp_misc_dev.this_device) {
 		device_remove_file(scp_misc_dev.this_device, &dev_attr_scp_A_status);
 		device_remove_file(scp_misc_dev.this_device, &dev_attr_scp_A_reg_status);
@@ -1125,6 +1320,14 @@ static void ares_scp_remove(struct platform_device *pdev)
 		flush_workqueue(scp_wq);
 		destroy_workqueue(scp_wq);
 		scp_wq = NULL;
+	}
+	if (scp_ap_dram_virt) {
+		iounmap(scp_ap_dram_virt);
+		scp_ap_dram_virt = NULL;
+	}
+	if (scp_loader_virt) {
+		iounmap(scp_loader_virt);
+		scp_loader_virt = NULL;
 	}
 	if (scp_mem_base_virt) {
 		iounmap(scp_mem_base_virt);
