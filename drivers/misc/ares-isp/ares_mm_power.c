@@ -294,6 +294,10 @@ static const struct ares_larb_info ares_larbs[] = {
 		.ostd = { 0x5, 0x5, 0x5, 0x5, 0x1, 0x3f },
 	},
 	{
+		.larb_id = 3, .pa = 0x1f004000UL, .num_ports = 6,
+		.ostd = { 0x5, 0x5, 0x5, 0x5, 0x1, 0x3f },
+	},
+	{
 		.larb_id = 9, .pa = 0x1502e000UL, .num_ports = 29,
 		.ostd = { 0x9, 0x7, 0xf, 0x8, 0x1, 0x8, 0x9, 0x3, 0x3, 0x6,
 			  0x7, 0x4, 0x9, 0x3, 0x4, 0xe, 0x1, 0x7, 0x8, 0x7,
@@ -890,7 +894,7 @@ void ares_mm_smi_config_larb(u32 larb_id, bool enable_mmu)
 	base = g_pwr.larb_base[larb_id];
 	writel_relaxed(0x1, base + SMI_LARB_SW_FLAG);
 
-	if (larb_id == 2 || larb_id == 13 || larb_id == 14 ||
+	if (larb_id == 2 || larb_id == 3 || larb_id == 13 || larb_id == 14 ||
 	    larb_id == 16 || larb_id == 17 || larb_id == 18)
 		writel_relaxed(0x370256, base + SMI_LARB_CMD_THRT_CON);
 	else
@@ -947,6 +951,7 @@ EXPORT_SYMBOL_GPL(ares_mm_smi_config_ipe_larbs);
 void ares_mm_smi_config_mdp_larbs(bool enable_mmu)
 {
 	ares_mm_smi_config_larb(2, enable_mmu);
+	ares_mm_smi_config_larb(3, enable_mmu);
 }
 EXPORT_SYMBOL_GPL(ares_mm_smi_config_mdp_larbs);
 

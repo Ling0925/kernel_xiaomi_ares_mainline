@@ -318,7 +318,7 @@ static const u32 mt6893_mdp_base[] = {
 /* Engine flag group masks from mdp/mt6893/mdp_engine.h */
 #define ARES_ENG_WPE_BITS	0x000000000000000fULL
 #define ARES_ENG_ISP_BITS	0x00000000000000f0ULL
-#define ARES_ENG_MDP_BITS	0x00000ffffff0ff00ULL
+#define ARES_ENG_MDP_BITS	0x00000fffffffff00ULL
 
 /* Readback slot pool (4KB DMA coherent pages, 1024 u32 slots per block) */
 #define ARES_MAX_RB_SLOTS	64
@@ -1280,35 +1280,68 @@ static void ares_mdp_init_dts_cache(void)
 	static const struct {
 		u16 id;
 		const char *name;
+		u16 fallback_hw_ev;
 	} ev_map[] = {
-		{  0, "mdp_rdma0_sof" }, {  1, "mdp_rdma1_sof" },
-		{  2, "mdp_rdma2_sof" }, {  3, "mdp_rdma3_sof" },
-		{  4, "mdp_rsz0_sof" },  {  5, "mdp_rsz1_sof" },
-		{  6, "mdp_rsz2_sof" },  {  7, "mdp_rsz3_sof" },
-		{  8, "mdp_tdshp_sof" }, {  9, "mdp_tdshp1_sof" },
-		{ 10, "mdp_tdshp2_sof" },{ 11, "mdp_tdshp3_sof" },
-		{ 14, "mdp_wrot0_sof" }, { 15, "mdp_wrot1_sof" },
-		{ 16, "mdp_wrot2_sof" }, { 17, "mdp_wrot3_sof" },
-		{ 19, "mdp_rdma0_frame_done" }, { 20, "mdp_rdma1_frame_done" },
-		{ 21, "mdp_rdma2_frame_done" }, { 22, "mdp_rdma3_frame_done" },
-		{ 23, "mdp_rsz0_frame_done" },  { 24, "mdp_rsz1_frame_done" },
-		{ 25, "mdp_rsz2_frame_done" },  { 26, "mdp_rsz3_frame_done" },
-		{ 27, "mdp_tdshp0_frame_done" },{ 28, "mdp_tdshp1_frame_done" },
-		{ 29, "mdp_tdshp2_frame_done" },{ 30, "mdp_tdshp3_frame_done" },
-		{ 33, "mdp_wrot0_write_frame_done" }, { 34, "mdp_wrot1_write_frame_done" },
-		{ 35, "mdp_wrot2_write_frame_done" }, { 36, "mdp_wrot3_write_frame_done" },
-		{ 43, "dip_cq_thread0_frame_done" },  { 44, "dip_cq_thread1_frame_done" },
-		{ 45, "dip_cq_thread2_frame_done" },  { 46, "dip_cq_thread3_frame_done" },
-		{ 47, "dip_cq_thread4_frame_done" },  { 48, "dip_cq_thread5_frame_done" },
-		{ 49, "dip_cq_thread6_frame_done" },  { 50, "dip_cq_thread7_frame_done" },
-		{ 51, "dip_cq_thread8_frame_done" },  { 52, "dip_cq_thread9_frame_done" },
-		{ 53, "dip_cq_thread10_frame_done" }, { 54, "dip_cq_thread11_frame_done" },
-		{ 55, "dip_cq_thread12_frame_done" }, { 56, "dip_cq_thread13_frame_done" },
-		{ 57, "dip_cq_thread14_frame_done" }, { 58, "dip_cq_thread15_frame_done" },
-		{ 94, "dip2_cq_thread0_frame_done" }, { 95, "dip2_cq_thread1_frame_done" },
-		{ 96, "dip2_cq_thread2_frame_done" }, { 97, "dip2_cq_thread3_frame_done" },
-		{ 98, "dip2_cq_thread4_frame_done" }, { 99, "dip2_cq_thread5_frame_done" },
-		{ 100, "dip2_cq_thread6_frame_done" },{ 101, "dip2_cq_thread7_frame_done" },
+		/* MDP SOF (0..17) */
+		{  0, "mdp_rdma0_sof", 256 }, {  1, "mdp_rdma1_sof", 257 },
+		{  2, "mdp_rdma2_sof", 258 }, {  3, "mdp_rdma3_sof", 259 },
+		{  4, "mdp_rsz0_sof",  268 }, {  5, "mdp_rsz1_sof",  269 },
+		{  6, "mdp_rsz2_sof",  270 }, {  7, "mdp_rsz3_sof",  271 },
+		{  8, "mdp_tdshp_sof", 276 }, {  9, "mdp_tdshp1_sof", 277 },
+		{ 10, "mdp_tdshp2_sof",278 }, { 11, "mdp_tdshp3_sof", 279 },
+		{ 14, "mdp_wrot0_sof", 272 }, { 15, "mdp_wrot1_sof", 273 },
+		{ 16, "mdp_wrot2_sof", 274 }, { 17, "mdp_wrot3_sof", 275 },
+		/* MDP EOF (19..36) */
+		{ 19, "mdp_rdma0_frame_done", 307 }, { 20, "mdp_rdma1_frame_done", 306 },
+		{ 21, "mdp_rdma2_frame_done", 305 }, { 22, "mdp_rdma3_frame_done", 304 },
+		{ 23, "mdp_rsz0_frame_done",  303 }, { 24, "mdp_rsz1_frame_done",  302 },
+		{ 25, "mdp_rsz2_frame_done",  301 }, { 26, "mdp_rsz3_frame_done",  300 },
+		{ 27, "mdp_tdshp0_frame_done",295 }, { 28, "mdp_tdshp1_frame_done",294 },
+		{ 29, "mdp_tdshp2_frame_done",293 }, { 30, "mdp_tdshp3_frame_done",292 },
+		{ 33, "mdp_wrot0_write_frame_done", 291 }, { 34, "mdp_wrot1_write_frame_done", 290 },
+		{ 35, "mdp_wrot2_write_frame_done", 289 }, { 36, "mdp_wrot3_write_frame_done", 288 },
+		/* DIP CQ threads 0..18 (43..61) */
+		{ 43, "dip_cq_thread0_frame_done",  33 }, { 44, "dip_cq_thread1_frame_done",  34 },
+		{ 45, "dip_cq_thread2_frame_done",  35 }, { 46, "dip_cq_thread3_frame_done",  36 },
+		{ 47, "dip_cq_thread4_frame_done",  37 }, { 48, "dip_cq_thread5_frame_done",  38 },
+		{ 49, "dip_cq_thread6_frame_done",  39 }, { 50, "dip_cq_thread7_frame_done",  40 },
+		{ 51, "dip_cq_thread8_frame_done",  41 }, { 52, "dip_cq_thread9_frame_done",  42 },
+		{ 53, "dip_cq_thread10_frame_done", 43 }, { 54, "dip_cq_thread11_frame_done", 44 },
+		{ 55, "dip_cq_thread12_frame_done", 45 }, { 56, "dip_cq_thread13_frame_done", 46 },
+		{ 57, "dip_cq_thread14_frame_done", 47 }, { 58, "dip_cq_thread15_frame_done", 48 },
+		{ 59, "dip_cq_thread16_frame_done", 49 }, { 60, "dip_cq_thread17_frame_done", 50 },
+		{ 61, "dip_cq_thread18_frame_done", 51 },
+		/* WPE frame done (64..65) */
+		{ 64, "wpe_a_frame_done", 55 }, { 65, "wpe_b_frame_done", 23 },
+		/* Direct-link relay SOF (66..69) */
+		{ 66, "img_dl_relay_sof",  284 }, { 67, "img_dl_relay1_sof", 285 },
+		{ 68, "img_dl_relay2_sof", 286 }, { 69, "img_dl_relay3_sof", 287 },
+		/* Dual DIP IMG1 TX frame done 0..23 (70..93) */
+		{ 70, "dip_cq_thread0_frame_done",  33 }, { 71, "dip_cq_thread1_frame_done",  34 },
+		{ 72, "dip_cq_thread2_frame_done",  35 }, { 73, "dip_cq_thread3_frame_done",  36 },
+		{ 74, "dip_cq_thread4_frame_done",  37 }, { 75, "dip_cq_thread5_frame_done",  38 },
+		{ 76, "dip_cq_thread6_frame_done",  39 }, { 77, "dip_cq_thread7_frame_done",  40 },
+		{ 78, "dip_cq_thread8_frame_done",  41 }, { 79, "dip_cq_thread9_frame_done",  42 },
+		{ 80, "dip_cq_thread10_frame_done", 43 }, { 81, "dip_cq_thread11_frame_done", 44 },
+		{ 82, "dip_cq_thread12_frame_done", 45 }, { 83, "dip_cq_thread13_frame_done", 46 },
+		{ 84, "dip_cq_thread14_frame_done", 47 }, { 85, "dip_cq_thread15_frame_done", 48 },
+		{ 86, "dip_cq_thread16_frame_done", 49 }, { 87, "dip_cq_thread17_frame_done", 50 },
+		{ 88, "dip_cq_thread18_frame_done", 51 }, { 89, "dip_cq_thread19_frame_done", 52 },
+		{ 90, "dip_cq_thread20_frame_done", 53 }, { 91, "dip_cq_thread21_frame_done", 54 },
+		{ 92, "dip_cq_thread22_frame_done", 55 }, { 93, "dip_cq_thread23_frame_done", 56 },
+		/* Dual DIP IMG2 TX frame done 0..23 (94..117) */
+		{  94, "dip2_cq_thread0_frame_done",   1 }, {  95, "dip2_cq_thread1_frame_done",   2 },
+		{  96, "dip2_cq_thread2_frame_done",   3 }, {  97, "dip2_cq_thread3_frame_done",   4 },
+		{  98, "dip2_cq_thread4_frame_done",   5 }, {  99, "dip2_cq_thread5_frame_done",   6 },
+		{ 100, "dip2_cq_thread6_frame_done",   7 }, { 101, "dip2_cq_thread7_frame_done",   8 },
+		{ 102, "dip2_cq_thread8_frame_done",   9 }, { 103, "dip2_cq_thread9_frame_done",  10 },
+		{ 104, "dip2_cq_thread10_frame_done", 11 }, { 105, "dip2_cq_thread11_frame_done", 12 },
+		{ 106, "dip2_cq_thread12_frame_done", 13 }, { 107, "dip2_cq_thread13_frame_done", 14 },
+		{ 108, "dip2_cq_thread14_frame_done", 15 }, { 109, "dip2_cq_thread15_frame_done", 16 },
+		{ 110, "dip2_cq_thread16_frame_done", 17 }, { 111, "dip2_cq_thread17_frame_done", 18 },
+		{ 112, "dip2_cq_thread18_frame_done", 19 }, { 113, "dip2_cq_thread19_frame_done", 20 },
+		{ 114, "dip2_cq_thread20_frame_done", 21 }, { 115, "dip2_cq_thread21_frame_done", 22 },
+		{ 116, "dip2_cq_thread22_frame_done", 23 }, { 117, "dip2_cq_thread23_frame_done", 24 },
 	};
 	int i;
 
@@ -1318,8 +1351,8 @@ static void ares_mdp_init_dts_cache(void)
 	for (i = 0; i < ARRAY_SIZE(ev_map); i++) {
 		int hw_ev = ares_gce_lookup_event(ev_map[i].name);
 
-		if (hw_ev >= 0)
-			g_mdp.dts_cache.eventTable[ev_map[i].id] = hw_ev;
+		g_mdp.dts_cache.eventTable[ev_map[i].id] =
+			(hw_ev >= 0) ? hw_ev : ev_map[i].fallback_hw_ev;
 	}
 
 	g_mdp.dts_cache.MDPBaseAddress[0] = 0x1f001000; /* mdp_mutex */

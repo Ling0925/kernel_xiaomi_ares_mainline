@@ -14,6 +14,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/of_address.h>
 #include <linux/of_irq.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
@@ -50,6 +51,7 @@
 #define GCE_THR_END_ADDR		0x24
 #define GCE_THR_WAIT_TOKEN		0x30
 #define GCE_THR_PRIORITY		0x40
+#define GCE_THR_INST_CYCLES		0x50
 
 #define GCE_THR_IRQ_DONE		BIT(0)
 #define GCE_THR_IRQ_ERROR		0x12
@@ -104,6 +106,7 @@ struct ares_gce_thr {
 	struct mutex lock;
 	struct completion done;
 	void __iomem *base;
+	struct ares_gce_pkt *pkt;
 	int id;
 	int status;
 	bool busy;
@@ -412,8 +415,13 @@ int ares_gce_pkt_finalize(struct ares_gce_pkt *pkt)
 	ret = gce_emit(pkt, GCE_EOC_IRQ_EN, 0, 0, 0, 0, 0, 0, GCE_CODE_EOC);
 	if (ret)
 		return ret;
-	/* JUMP +8 (terminates thread at end_addr) */
-	return gce_emit(pkt, GCE_INST_SIZE, 0, 0, 0, 0, 0, 0, GCE_CODE_JUMP);
+	/*
+	 * JUMP +1 instruction (GCE_INST_SIZE >> MT6893_GCE_PA_SHIFT) to land
+	 * cleanly on end_addr and terminate the thread. Sending unshifted 8
+	 * jumps +64 bytes past end_addr into zeroed memory (irq=0x11!).
+	 */
+	return gce_emit(pkt, GCE_INST_SIZE >> MT6893_GCE_PA_SHIFT,
+			0, 0, 0, 0, 0, 0, GCE_CODE_JUMP);
 }
 EXPORT_SYMBOL_GPL(ares_gce_pkt_finalize);
 
@@ -450,14 +458,25 @@ static irqreturn_t ares_gce_isr(int irq, void *dev_id)
 		writel(0, thr->base + GCE_THR_ENABLE_TASK);
 
 		if (thr_sta & GCE_THR_IRQ_ERROR) {
-			pr_warn_ratelimited("ares_mdp_cmdq: GCE thr%d error irq=0x%x pc=0x%x wait=0x%x\n",
-					    thr->id, thr_sta,
-					    readl_relaxed(thr->base + GCE_THR_CURR_ADDR),
-					    readl_relaxed(thr->base + GCE_THR_WAIT_TOKEN));
+			u32 pc = readl_relaxed(thr->base + GCE_THR_CURR_ADDR);
+			u32 end = readl_relaxed(thr->base + GCE_THR_END_ADDR);
+			u32 wt = readl_relaxed(thr->base + GCE_THR_WAIT_TOKEN);
+			u64 inst = 0;
+
+			if (thr->pkt && thr->pkt->va) {
+				u64 pc_pa = (u64)pc << MT6893_GCE_PA_SHIFT;
+				if (pc_pa >= thr->pkt->pa &&
+				    pc_pa + GCE_INST_SIZE <= thr->pkt->pa + thr->pkt->buf_size)
+					inst = *(u64 *)((u8 *)thr->pkt->va + (pc_pa - thr->pkt->pa));
+			}
+			pr_warn_ratelimited("ares_mdp_cmdq: GCE thr%d error irq=0x%x pc=0x%x end=0x%x wait=0x%x inst=0x%016llx\n",
+					    thr->id, thr_sta, pc, end, wt, inst);
+			gce_thread_reset(thr);
 			thr->status = -EIO;
 		} else {
 			thr->status = 0;
 		}
+		thr->pkt = NULL;
 		thr->busy = false;
 		complete(&thr->done);
 		handled = true;
@@ -481,6 +500,7 @@ int ares_gce_exec_sync(struct ares_gce_pkt *pkt, u32 prio, int timeout_ms)
 
 	mutex_lock(&thr->lock);
 	reinit_completion(&thr->done);
+	thr->pkt = pkt;
 	thr->status = 0;
 	thr->busy = true;
 
@@ -493,6 +513,7 @@ int ares_gce_exec_sync(struct ares_gce_pkt *pkt, u32 prio, int timeout_ms)
 
 	gce_thread_reset(thr);
 	writel_relaxed(0, thr->base + GCE_THR_IRQ_STATUS);
+	writel_relaxed(0, thr->base + GCE_THR_INST_CYCLES);
 	writel_relaxed(GCE_THR_IRQ_EN, thr->base + GCE_THR_IRQ_ENABLE);
 	writel_relaxed(prio & 0x7, thr->base + GCE_THR_PRIORITY);
 	writel_relaxed((u32)(pkt->pa >> MT6893_GCE_PA_SHIFT),
@@ -512,6 +533,7 @@ int ares_gce_exec_sync(struct ares_gce_pkt *pkt, u32 prio, int timeout_ms)
 		       readl_relaxed(thr->base + GCE_THR_WAIT_TOKEN));
 		writel(0, thr->base + GCE_THR_ENABLE_TASK);
 		gce_thread_reset(thr);
+		thr->pkt = NULL;
 		thr->busy = false;
 		ret = -ETIMEDOUT;
 	} else {
@@ -544,12 +566,34 @@ int ares_gce_init(void)
 	}
 
 	/* Find gce_mbox_m@10318000 for IRQ and gce@10318000 for event table */
-	np = of_find_compatible_node(NULL, NULL, "mediatek,mailbox-gce");
-	if (np) {
-		g_gce.irq = irq_of_parse_and_map(np, 0);
-		of_node_put(np);
+	for_each_compatible_node(np, NULL, "mediatek,mailbox-gce") {
+		struct resource res;
+
+		if (of_address_to_resource(np, 0, &res) == 0 &&
+		    res.start == MT6893_GCE_M_PA) {
+			g_gce.irq = irq_of_parse_and_map(np, 0);
+			of_node_put(np);
+			break;
+		}
 	}
-	g_gce.dts_gce = of_find_compatible_node(NULL, NULL, "mediatek,gce");
+	if (g_gce.irq <= 0) {
+		np = of_find_compatible_node(NULL, NULL, "mediatek,mailbox-gce");
+		if (np) {
+			g_gce.irq = irq_of_parse_and_map(np, 0);
+			of_node_put(np);
+		}
+	}
+	for_each_compatible_node(np, NULL, "mediatek,gce") {
+		struct resource res;
+
+		if (of_address_to_resource(np, 0, &res) == 0 &&
+		    res.start == MT6893_GCE_M_PA) {
+			g_gce.dts_gce = np;
+			break;
+		}
+	}
+	if (!g_gce.dts_gce)
+		g_gce.dts_gce = of_find_compatible_node(NULL, NULL, "mediatek,gce");
 
 	for (i = 0; i < ARES_GCE_NUM_THR; i++) {
 		struct ares_gce_thr *thr = &g_gce.thr[i];
@@ -560,11 +604,13 @@ int ares_gce_init(void)
 		init_completion(&thr->done);
 	}
 
-	/* Enable GCE2 clock & initialize default GPR tokens (700..704, 710, 711) */
+	/* Enable GCE2 clock, clear HW events 0..511, and set default SW tokens */
 	ares_mm_gce_clk_enable(true);
 	writel_relaxed(readl_relaxed(g_gce.base + GCE_CTL_INT0) & ~BIT(16),
 		       g_gce.base + GCE_CTL_INT0);
 	writel_relaxed(GENMASK(2, 0), g_gce.base + GCE_GCTL_VALUE);
+	for (i = 0; i < 512; i++)
+		ares_gce_set_token(i, false);
 	for (i = 700; i <= 704; i++)
 		ares_gce_set_token(i, true);
 	ares_gce_set_token(710, true);
