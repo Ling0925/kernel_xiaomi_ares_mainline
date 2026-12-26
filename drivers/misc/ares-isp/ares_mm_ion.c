@@ -298,6 +298,7 @@ struct ares_ion_buffer {
 	struct page **pages;
 	unsigned int npages;
 	struct sg_table sgt;
+	bool sgt_dma_mapped;
 	/* Foreign dma_buf (when imported via ION_IOC_IMPORT from gralloc/dma_heap) */
 	bool is_foreign;
 	struct dma_buf *dmabuf;
@@ -351,6 +352,13 @@ static void ares_ion_buffer_free_kref(struct kref *kref)
 	} else {
 		if (buf->vaddr)
 			vunmap(buf->vaddr);
+		if (buf->sgt_dma_mapped) {
+			struct device *dev = ares_mm_iommu_get_dev();
+
+			if (dev)
+				dma_unmap_sgtable(dev, &buf->sgt, DMA_BIDIRECTIONAL, 0);
+			buf->sgt_dma_mapped = false;
+		}
 		sg_free_table(&buf->sgt);
 		if (buf->pages) {
 			for (i = 0; i < buf->npages; i++) {
@@ -614,6 +622,22 @@ static struct ares_ion_buffer *ares_ion_alloc_buf(size_t len, unsigned int flags
 					0, aligned_len, GFP_KERNEL);
 	if (ret)
 		goto err_pages;
+
+	/*
+	 * Populate sg dma_address/dma_length AND clean/invalidate initial
+	 * __GFP_ZERO linear-map cache lines so write-combine mappings (e.g.
+	 * CCU firmware DDR) and subsequent dma_sync_sgtable_for_device/cpu()
+	 * calls actually maintain ARM64 cache coherency!
+	 */
+	if (ares_mm_iommu_get_dev()) {
+		ret = dma_map_sgtable(ares_mm_iommu_get_dev(), &buf->sgt,
+				      DMA_BIDIRECTIONAL, 0);
+		if (ret) {
+			sg_free_table(&buf->sgt);
+			goto err_pages;
+		}
+		buf->sgt_dma_mapped = true;
+	}
 
 	exp_info.ops = &ares_ion_dmabuf_ops;
 	exp_info.size = aligned_len;

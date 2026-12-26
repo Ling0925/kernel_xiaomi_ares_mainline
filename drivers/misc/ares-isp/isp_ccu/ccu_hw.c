@@ -58,6 +58,7 @@ static uint64_t pmem_base;
 
 static struct ccu_device_s *ccu_dev;
 static struct task_struct *enque_task;
+static bool ccu_irq_requested;
 
 static struct mutex cmd_mutex;
 static bool cmd_done;
@@ -293,27 +294,26 @@ int ccu_init_hw(struct ccu_device_s *device)
 	LOG_DBG("(0x%llx),(0x%llx),(0x%llx)\n",
 		ccu_base, camsys_base, bin_base);
 
-
-	if (request_irq(device->irq_num,
-		ccu_isr_handler, IRQF_TRIGGER_NONE, "ccu", NULL)) {
-		LOG_ERR("fail to request ccu irq!\n");
-		ret = -ENODEV;
-		goto out;
-	}
-
-out:
 	return ret;
 }
 
 int ccu_uninit_hw(struct ccu_device_s *device)
 {
+	if (ccu_irq_requested && ccu_dev) {
+		free_irq(ccu_dev->irq_num, ccu_dev);
+		ccu_irq_requested = false;
+	}
+
 	if (enque_task) {
 		kthread_stop(enque_task);
 		enque_task = NULL;
 	}
 
-	flush_workqueue(ap_task_manage.ApTaskWorkQueue);
-	destroy_workqueue(ap_task_manage.ApTaskWorkQueue);
+	if (ap_task_manage.ApTaskWorkQueue) {
+		flush_workqueue(ap_task_manage.ApTaskWorkQueue);
+		destroy_workqueue(ap_task_manage.ApTaskWorkQueue);
+		ap_task_manage.ApTaskWorkQueue = NULL;
+	}
 
 	return 0;
 }
@@ -564,6 +564,10 @@ int ccu_run(struct ccu_run_s *info)
 	}
 	remapOffset = bin_mem->mva - CCU_CACHE_BASE;
 	ccu_irq_enable();
+	#if defined(CONFIG_MTK_IOMMU_PGTABLE_EXT) && \
+	(CONFIG_MTK_IOMMU_PGTABLE_EXT == 34)
+	ccu_write_reg_bit(ccu_base, CTRL, H2X_MSB, 1);
+	#endif
 	ccu_H2X_MSB = ccu_read_reg_bit(ccu_base, CTRL, H2X_MSB);
 	ccu_write_reg(ccu_base, AXI_REMAP, remapOffset);
 	LOG_INF_MUST("set CCU remap offset: %x\n", remapOffset);
@@ -587,8 +591,9 @@ int ccu_run(struct ccu_run_s *info)
 	mmu_enable_reg = ccu_read_reg(ccu_base, H2X_CFG);
 	ccu_write_reg(ccu_base, H2X_CFG, (mmu_enable_reg | MMU_ENABLE_BIT));
 
-	/*smp_inner_dcache_flush_all();*/
-	/*LOG_DBG("cache flushed 2\n");*/
+	/* Ensure all firmware/DMEM/register writes hit DDR/HW before starting CCU */
+	wmb();
+
 	/*3. Set CCU_A_RESET. CCU_HW_RST=0*/
 	/*ccu_write_reg_bit(ccu_base, RESET, CCU_HW_RST, 0);*/
 	ccu_write_reg_bit(ccu_base, CCU_CTL, CCU_RUN_REQ, 1);
@@ -616,8 +621,13 @@ int ccu_run(struct ccu_run_s *info)
 
 	if (timeout <= 0) {
 		LOG_ERR("CCU init timeout\n");
-		LOG_ERR("ccu initial debug info: %x\n",
-			ccu_read_reg(ccu_base, SPREG_08_CCU_INIT_CHECK));
+		LOG_ERR("ccu initial debug info: %x (ST=%x CTRL=%x H2X=%x REMAP=%x RST=%x)\n",
+			ccu_read_reg(ccu_base, SPREG_08_CCU_INIT_CHECK),
+			ccu_read_reg(ccu_base, CCU_ST),
+			ccu_read_reg(ccu_base, CTRL),
+			ccu_read_reg(ccu_base, H2X_CFG),
+			ccu_read_reg(ccu_base, AXI_REMAP),
+			ccu_read_reg(ccu_base, RESET));
 		return -ETIMEDOUT;
 	}
 
@@ -909,20 +919,27 @@ int ccu_irq_enable(void)
 
 	ccu_write_reg(ccu_base, EINTC_CLR, 0xFF);
 	ccu_read_reg(ccu_base, EINTC_ST);
-	if (request_irq(ccu_dev->irq_num, ccu_isr_handler,
-		IRQF_TRIGGER_NONE, "ccu", NULL)) {
-		LOG_ERR("fail to request ccu irq!\n");
-		ret = -ENODEV;
+	if (!ccu_irq_requested) {
+		if (request_irq(ccu_dev->irq_num, ccu_isr_handler,
+			IRQF_TRIGGER_NONE, "ccu", ccu_dev)) {
+			LOG_ERR("fail to request ccu irq!\n");
+			ret = -ENODEV;
+		} else {
+			ccu_irq_requested = true;
+		}
 	}
 
-	return 0;
+	return ret;
 }
 
 int ccu_irq_disable(void)
 {
 	LOG_DBG_MUST("%s+.\n", __func__);
 
-	free_irq(ccu_dev->irq_num, NULL);
+	if (ccu_irq_requested) {
+		free_irq(ccu_dev->irq_num, ccu_dev);
+		ccu_irq_requested = false;
+	}
 	ccu_write_reg(ccu_base, EINTC_CLR, 0xFF);
 	ccu_read_reg(ccu_base, EINTC_ST);
 

@@ -46,7 +46,9 @@
 #include "ion_drv.h"
 #include <linux/iommu.h>
 #define CONFIG_MTK_IOMMU_V2 1
+#ifndef CONFIG_MTK_IOMMU_PGTABLE_EXT
 #define CONFIG_MTK_IOMMU_PGTABLE_EXT 34
+#endif
 #include "ares_isp_mm.h"
 
 #ifdef CONFIG_MTK_IOMMU_V2
@@ -1446,22 +1448,14 @@ EXIT:
 
 static void ccu_remove(struct platform_device *pDev)
 {
-	/*    struct resource *pRes; */
-	int irq_num;
-
 	/*  */
 	LOG_DBG("- E.");
 
-	/*uninit hw*/
+	/*uninit hw (frees IRQ cleanly if requested)*/
 	ccu_uninit_hw(g_ccu_device);
 
 	/* unregister char driver. */
 	ccu_unreg_chardev();
-
-	/* Release IRQ */
-	disable_irq(g_ccu_device->irq_num);
-	irq_num = platform_get_irq(pDev, 0);
-	free_irq(irq_num, (void *)ccu_chardev);
 
 	/* kill tasklet */
 	/*for (i = 0; i < CCU_IRQ_NUM_TYPES; i++) {*/
