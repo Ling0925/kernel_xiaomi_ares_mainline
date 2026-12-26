@@ -398,8 +398,7 @@ static int ares_retained_quiesce(struct ares_retained *r)
 				 10, 100000, false, r);
 }
 
-static int ares_retained_frame(struct ares_retained *r,
-			       void (*on_sof)(void *), void *on_sof_ctx)
+static int ares_retained_frame(struct ares_retained *r)
 {
 	ktime_t t0;
 	u32 status = 0;
@@ -460,17 +459,6 @@ static int ares_retained_frame(struct ares_retained *r,
 		writel(0, r->dsi + 0x00);
 		writel(1, r->dsi + 0x00);
 
-		/*
-		 * Match stock 4.14 EVENT_DSI0_SOF (mtk_drm_crtc.c:6647):
-		 * previous frame is already DSI_DONE + dma_idle and OVL0 has
-		 * switched to the new FB at TE + ~30 us; emit PresentFence /
-		 * previous-FB releaseFence right at SOF while keeping the new
-		 * FB protected until the next frame's SOF (after this frame's
-		 * DSI_DONE + dma_idle).
-		 */
-		if (on_sof)
-			on_sof(on_sof_ctx);
-
 		left = wait_for_completion_timeout(&r->frame_done,
 						   msecs_to_jiffies(60));
 		ares_dsi_inten_update(r, 0, BIT(4) | BIT(12) | BIT(14));
@@ -493,8 +481,6 @@ static int ares_retained_frame(struct ares_retained *r,
 	} else {
 		writel(0, r->dsi + 0x00);
 		writel(1, r->dsi + 0x00);
-		if (on_sof)
-			on_sof(on_sof_ctx);
 		ret = readl_poll_timeout(r->dsi + 0x0c, status,
 					 (status & BIT(4)) && !(status & BIT(31)),
 					 50, 100000);
@@ -1283,8 +1269,7 @@ static int ares_retained_set_address(struct ares_retained *r, u32 address,
 }
 
 static int ares_retained_scanout(struct ares_retained *r, u32 address,
-				  u32 pitch, u32 format, bool opaque,
-				  void (*on_sof)(void *), void *on_sof_ctx)
+				  u32 pitch, u32 format, bool opaque)
 {
 	int ret;
 
@@ -1296,7 +1281,7 @@ static int ares_retained_scanout(struct ares_retained *r, u32 address,
 	ret = ares_retained_set_address(r, address, pitch, format, opaque);
 	if (ret)
 		goto out;
-	ret = ares_retained_frame(r, on_sof, on_sof_ctx);
+	ret = ares_retained_frame(r);
 	if (!ret && unlikely(!ares_retained_dma_idle(r))) {
 		bool idle;
 

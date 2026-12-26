@@ -678,30 +678,6 @@ static void ares_scanout_flush(struct ares_lk_device *sdev, bool drop_queued)
 		ares_send_vblank_event(&sdev->crtc, dropped_ev);
 }
 
-struct ares_sof_ctx {
-	struct ares_lk_device *sdev;
-	struct drm_pending_vblank_event *ev;
-};
-
-static void ares_scanout_on_sof(void *data)
-{
-	struct ares_sof_ctx *ctx = data;
-	struct ares_lk_device *sdev = ctx->sdev;
-	struct drm_pending_vblank_event *ev = ctx->ev;
-
-	ctx->ev = NULL;
-	/*
-	 * Previous frame is already DSI_DONE + dma_idle and OVL0 is now reading
-	 * pending_fb; swap scanout_fb and emit OUT_FENCE at SOF (TE + ~30 us)
-	 * matching stock 4.14 EVENT_DSI0_SOF so SF PresentFence is on-time while
-	 * keeping the new scanout_fb protected until the next frame's SOF.
-	 */
-	ares_release_scanout(sdev);
-	sdev->scanout_fb = sdev->pending_fb;
-	sdev->pending_fb = NULL;
-	ares_send_vblank_event(&sdev->crtc, ev);
-}
-
 static void ares_scanout_work_fn(struct kthread_work *work)
 {
 	struct ares_lk_device *sdev =
@@ -710,7 +686,6 @@ static void ares_scanout_work_fn(struct kthread_work *work)
 	for (;;) {
 		struct drm_framebuffer *fb = NULL;
 		struct drm_pending_vblank_event *ev = NULL;
-		struct ares_sof_ctx sof_ctx;
 		u32 addr = 0, pitch = 0, format = 0;
 		bool opaque = true;
 		unsigned long flags;
@@ -744,22 +719,20 @@ static void ares_scanout_work_fn(struct kthread_work *work)
 		}
 
 		sdev->pending_fb = fb;
-		sof_ctx.sdev = sdev;
-		sof_ctx.ev = ev;
-		ret = ares_retained_scanout(sdev->retained, addr, pitch, format,
-					    opaque, ares_scanout_on_sof, &sof_ctx);
+		ret = ares_retained_scanout(sdev->retained, addr, pitch, format, opaque);
 		if (!ret) {
-			if (unlikely(sof_ctx.ev)) {
-				ares_release_scanout(sdev);
-				sdev->scanout_fb = sdev->pending_fb;
-				sdev->pending_fb = NULL;
-				ares_send_vblank_event(&sdev->crtc, sof_ctx.ev);
-				sof_ctx.ev = NULL;
-			}
+			ares_release_scanout(sdev);
+			sdev->scanout_fb = sdev->pending_fb;
+			sdev->pending_fb = NULL;
+			/*
+			 * Signal OUT_FENCE & flip_done ONLY AFTER DSI_DONE + dma_idle
+			 * (restoring b032dee zero-glitch guarantee so HWC/Panfrost can
+			 * never reuse an active scanout buffer mid-frame).
+			 */
+			ares_send_vblank_event(&sdev->crtc, ev);
 		} else {
 			ares_latch_fault(sdev, ret);
-			if (sof_ctx.ev)
-				ares_fail_vblank_event(&sdev->sysfb.dev, sof_ctx.ev, ret);
+			ares_fail_vblank_event(&sdev->sysfb.dev, ev, ret);
 			drm_err_once(&sdev->sysfb.dev,
 				     "retained DSI frame failed: %d; scanout stopped\n", ret);
 		}
