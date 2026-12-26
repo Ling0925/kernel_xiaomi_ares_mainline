@@ -278,7 +278,7 @@ unlock:
 	put_device(&pdev->dev);
 	if (ret)
 		return ret;
-	pr_info("ares-lk-drm: read-only preflight passed; explicit handoff required\n");
+	pr_debug("ares-lk-drm: read-only preflight passed; explicit handoff required\n");
 	return platform_driver_register(&ares_lk_platform_driver);
 }
 

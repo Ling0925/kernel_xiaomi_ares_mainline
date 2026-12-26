@@ -1113,7 +1113,7 @@ int ccu_load_segments(const struct firmware *fw, enum CCU_BIN_TYPE type)
 		}
 
 		}
-		LOG_ERR("phdr: type %d da 0x%x memsz 0x%x filesz 0x%x\n",
+		LOG_DBG_MUST("phdr: type %d da 0x%x memsz 0x%x filesz 0x%x\n",
 			phdr->p_type, da, memsz, filesz);
 
 		if (filesz > memsz) {

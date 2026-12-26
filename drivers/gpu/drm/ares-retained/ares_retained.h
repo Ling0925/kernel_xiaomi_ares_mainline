@@ -162,7 +162,7 @@ static struct ares_retained *ares_retained_init(struct device *dev,
 	spin_lock_init(&r->inten_lock);
 	init_completion(&r->frame_done);
 	init_completion(&r->te_done);
-	dev_info(dev, "retained DSI0/DSC top OVL0 layer1 mutex0 fb=%pa\n", &fb);
+	dev_dbg(dev, "retained DSI0/DSC top OVL0 layer1 mutex0 fb=%pa\n", &fb);
 	return r;
 }
 
@@ -806,7 +806,7 @@ static int ares_retained_set_disp_clk_locked(struct ares_retained *r, u32 sel)
 	writel(BIT(4), r->topckgen + 0x04);
 	udelay(20);
 	cfg1 = readl(r->topckgen + 0x20);
-	pr_info("ares-lk-drm: disp_sel switched to %u (cfg1=%#x)\n", cfg1 & 0xfU, cfg1);
+	pr_debug("ares-lk-drm: disp_sel switched to %u (cfg1=%#x)\n", cfg1 & 0xfU, cfg1);
 	return ((cfg1 & 0xfU) == sel) ? 0 : -EIO;
 }
 
@@ -902,7 +902,7 @@ static void ares_retained_apply_dsc_hardening(struct ares_retained *r)
 			for (p = 0; p < ARRAY_SIZE(larb_ostdl); p++)
 				writel(larb_ostdl[p], r->larb[i] + 0x200 + p * 4);
 		}
-		pr_info("ares-lk-drm: applied stock 4.14 DSC/OVL0/RDMA0(%uHz)/MMSYS/SMI hardening (dsc=%#x rdma=%#x,%#x,%#x mmsys=%#x,%#x)\n",
+		pr_debug("ares-lk-drm: applied stock 4.14 DSC/OVL0/RDMA0(%uHz)/MMSYS/SMI hardening (dsc=%#x rdma=%#x,%#x,%#x mmsys=%#x,%#x)\n",
 			r->panel_fps, readl(r->dsc + 0x00),
 			readl(r->rdma + 0x30), readl(r->rdma + 0x34),
 			readl(r->rdma + 0x40),
@@ -1090,7 +1090,10 @@ static int ares_retained_set_mipi_rate_locked(struct ares_retained *r, u32 rate_
 	r->max_frame_us = 0;
 	/* Keep panel 0x2F & 0xC3 receiver calibration matched to active MIPI speed */
 	(void)ares_retained_apply_panel_fps_locked(r, r->panel_fps);
-	pr_info("ares-lk-drm: MIPI_TX0 rate switched req=%uMbps actual=%uMbps ulps=%d,%d (con0=%#x con1=%#x)\n",
+	if (ulps_in_ret || ulps_out_ret)
+		pr_warn("ares-lk-drm: MIPI_TX0 rate switch req=%uMbps ulps timeout (%d,%d)\n",
+			rate_mbps, ulps_in_ret, ulps_out_ret);
+	pr_debug("ares-lk-drm: MIPI_TX0 rate switched req=%uMbps actual=%uMbps ulps=%d,%d (con0=%#x con1=%#x)\n",
 		rate_mbps, r->mipi_rate_mbps, ulps_in_ret, ulps_out_ret,
 		readl(r->mipi_tx + 0x2c), readl(r->mipi_tx + 0x30));
 	return 0;
