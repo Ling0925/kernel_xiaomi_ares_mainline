@@ -895,10 +895,10 @@ static bool g_is_dumping[ISP_DEV_NODE_NUM] = {0};
 						ptr[NORMAL_STR_LEN*(i+1) - 1] =\
 							'\0';\
 						\
-						LOG_INF("%s",\
+						LOG_DBG("%s",\
 						    &ptr[NORMAL_STR_LEN*i]);\
 					} else{\
-						LOG_INF("%s",\
+						LOG_DBG("%s",\
 						    &ptr[NORMAL_STR_LEN*i]);\
 						break;\
 					} \
@@ -4931,7 +4931,7 @@ static long ISP_ioctl(struct file *pFile, unsigned int Cmd, unsigned long Param)
 			}
 		}
 
-		LOG_NOTICE("NOTE_CQTHR,CQ_BA(0x%x,0x%x,0x%x),exp(%d),cqCnt(%d),immTrigger(%d)",
+		LOG_DBG("NOTE_CQTHR,CQ_BA(0x%x,0x%x,0x%x),exp(%d),cqCnt(%d),immTrigger(%d)",
 			g_cqBaseAddr[CAM_A][0], g_cqBaseAddr[CAM_B][0], g_cqBaseAddr[CAM_C][0],
 			cq0_note.exposureNum, cq0_note.cqCnt, immTrigger);
 

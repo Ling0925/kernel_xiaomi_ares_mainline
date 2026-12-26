@@ -3606,7 +3606,7 @@ static long WPE_ioctl(struct file *pFile,
 					IrqInfo.UserKey = 0;
 				}
 
-				LOG_INF(
+				LOG_DBG(
 					"IRQ clear(%d), type(%d), userKey(%d), timeout(%d), status(%d)\n",
 				     IrqInfo.Clear,
 				     IrqInfo.Type,

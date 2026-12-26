@@ -13,10 +13,12 @@
  * cleanly return -ENODEV (never touching IOMMU/APU HW) so NeuronRuntime exits
  * gracefully and camerahalserver completes onEnumerateDevicesLocked().
  */
+#include <linux/device.h>
 #include <linux/fs.h>
 #include <linux/ioctl.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
+#include <linux/sysfs.h>
 #include <linux/types.h>
 #include <linux/uaccess.h>
 
@@ -145,13 +147,13 @@ struct apusys_ioctl_ucmd {
 
 static int ares_apusys_open(struct inode *inode, struct file *filp)
 {
-	pr_info("ares_apusys: open by %s(%d)\n", current->comm, current->pid);
+	pr_debug("ares_apusys: open by %s(%d)\n", current->comm, current->pid);
 	return 0;
 }
 
 static int ares_apusys_release(struct inode *inode, struct file *filp)
 {
-	pr_info("ares_apusys: release by %s(%d)\n", current->comm, current->pid);
+	pr_debug("ares_apusys: release by %s(%d)\n", current->comm, current->pid);
 	return 0;
 }
 
@@ -160,8 +162,8 @@ static long ares_apusys_ioctl(struct file *filp, unsigned int cmd,
 {
 	void __user *uarg = (void __user *)arg;
 
-	pr_info("ares_apusys: ioctl cmd=0x%08x nr=%u by %s(%d)\n",
-		cmd, _IOC_NR(cmd), current->comm, current->pid);
+	pr_debug("ares_apusys: ioctl cmd=0x%08x nr=%u by %s(%d)\n",
+		 cmd, _IOC_NR(cmd), current->comm, current->pid);
 
 	switch (cmd) {
 	case APUSYS_IOCTL_HANDSHAKE: {
@@ -232,10 +234,49 @@ static const struct file_operations ares_apusys_fops = {
 	.compat_ioctl = ares_apusys_ioctl,
 };
 
+/*
+ * Expose /sys/class/misc/apusys/queue/{dla,dsp}_task_num returning "99\n".
+ * lib3a.af.assist.so AIAfAssistAlgoBase::isAPUResourceAvailable() opens
+ * /sys/class/misc/apusys/queue/dla_task_num and returns true if open() fails
+ * OR atoi(buf) < 2; returning "99\n" cleanly reports APU busy/unavailable so
+ * AI-AF skips NeuronRuntime (preventing per-frame ION leaks and Scudo SIGABRT
+ * in NeuronRuntime_release) while keeping CPU PDAF functional.
+ */
+static ssize_t dla_task_num_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "99\n");
+}
+static DEVICE_ATTR_RO(dla_task_num);
+
+static ssize_t dsp_task_num_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "99\n");
+}
+static DEVICE_ATTR_RO(dsp_task_num);
+
+static struct attribute *ares_apusys_queue_attrs[] = {
+	&dev_attr_dla_task_num.attr,
+	&dev_attr_dsp_task_num.attr,
+	NULL,
+};
+
+static const struct attribute_group ares_apusys_queue_group = {
+	.name = "queue",
+	.attrs = ares_apusys_queue_attrs,
+};
+
+static const struct attribute_group *ares_apusys_groups[] = {
+	&ares_apusys_queue_group,
+	NULL,
+};
+
 static struct miscdevice ares_apusys_miscdev = {
 	.minor = MISC_DYNAMIC_MINOR,
 	.name = APUSYS_DEV_NAME,
 	.fops = &ares_apusys_fops,
+	.groups = ares_apusys_groups,
 	.mode = 0666,
 };
 

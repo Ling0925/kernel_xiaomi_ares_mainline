@@ -51,6 +51,7 @@
 /* #include <mach/mt_spm_idle.h> For spm_enable_sodi()/spm_disable_sodi(). */
 
 #include <linux/of_platform.h>
+#include <linux/of_device.h>
 #include <linux/of_irq.h>
 #include <linux/of_address.h>
 
@@ -276,7 +277,12 @@ struct MFB_device {
 	int irq;
 };
 
-static struct MFB_device *MFB_devs;
+#define MSS_DEV_NODE_IDX 0
+#define MSF_DEV_NODE_IDX 1
+#define IMGSYS_DEV_MODE_IDX 2
+#define MFB_DEV_MAX 3
+
+static struct MFB_device MFB_devs[MFB_DEV_MAX];
 static int nr_MFB_devs;
 
 static struct device *MFB_cmdq_dev;
@@ -286,9 +292,6 @@ static u16 mss_token_id, msf_token_id;
 
 
 /* Get HW modules' base address from device nodes */
-#define MSS_DEV_NODE_IDX 0
-#define MSF_DEV_NODE_IDX 1
-#define IMGSYS_DEV_MODE_IDX 2
 
 /* static unsigned long gISPSYS_Reg[MFB_IRQ_TYPE_AMOUNT]; */
 
@@ -2945,7 +2948,7 @@ static long MFB_ioctl(struct file *pFile, unsigned int Cmd, unsigned long Param)
 					IrqInfo.UserKey = 0;
 				}
 
-				LOG_INF(
+				LOG_DBG(
 					"MSF IRQ clear(%d), type(%d), userKey(%d), timeout(%d), status(%d)\n",
 					IrqInfo.Clear, IrqInfo.Type,
 					IrqInfo.UserKey, IrqInfo.Timeout,
@@ -4035,21 +4038,19 @@ static signed int MFB_probe(struct platform_device *pDev)
 	/* Check platform_device parameters */
 #ifdef CONFIG_OF
 
+	unsigned long dev_idx;
+
 	if (pDev == NULL) {
 		dev_dbg(&pDev->dev, "pDev is NULL");
 		return -ENXIO;
 	}
 
-	nr_MFB_devs += 1;
-	_mfb_dev = krealloc(MFB_devs,
-		sizeof(struct MFB_device) * nr_MFB_devs, GFP_KERNEL);
-	if (!_mfb_dev) {
-		dev_dbg(&pDev->dev, "Unable to allocate MFB_devs\n");
-		return -ENOMEM;
-	}
-	MFB_devs = _mfb_dev;
+	dev_idx = (unsigned long)of_device_get_match_data(&pDev->dev);
+	if (dev_idx >= MFB_DEV_MAX)
+		return -EINVAL;
 
-	MFB_dev = &(MFB_devs[nr_MFB_devs - 1]);
+	nr_MFB_devs += 1;
+	MFB_dev = &(MFB_devs[dev_idx]);
 	MFB_dev->dev = &pDev->dev;
 
 	/* iomap registers */
@@ -4130,7 +4131,7 @@ static signed int MFB_probe(struct platform_device *pDev)
 
 	/*cmdq*/
 	MFB_cmdq_dev = &pDev->dev;
-	if (nr_MFB_devs == 1) {
+	if (dev_idx == MSS_DEV_NODE_IDX) {
 		mss_clt = cmdq_mbox_create(MFB_cmdq_dev, 0);
 		LOG_INF("mss_clt: 0x%p\n", mss_clt);
 		of_property_read_u16(MFB_cmdq_dev->of_node,
@@ -4139,7 +4140,7 @@ static signed int MFB_probe(struct platform_device *pDev)
 				"mss_token", &mss_token_id);
 
 	}
-	if (nr_MFB_devs == 2) {
+	if (dev_idx == MSF_DEV_NODE_IDX) {
 		msf_clt = cmdq_mbox_create(MFB_cmdq_dev, 0);
 		LOG_INF("msf_clt: 0x%p\n", msf_clt);
 		of_property_read_u16(MFB_cmdq_dev->of_node,
@@ -4476,16 +4477,16 @@ int MFB_pm_restore_noirq(struct device *device)
  */
 #if (MTK_MFB_REG_VERSION >= 2)
 static const struct of_device_id MFB_of_ids[] = {
-	{.compatible = "mediatek,mss_b",},
-	{.compatible = "mediatek,msf_b",},
-	{.compatible = "mediatek,imgsys_mfb_b",},
+	{.compatible = "mediatek,mss_b", .data = (void *)MSS_DEV_NODE_IDX},
+	{.compatible = "mediatek,msf_b", .data = (void *)MSF_DEV_NODE_IDX},
+	{.compatible = "mediatek,imgsys_mfb_b", .data = (void *)IMGSYS_DEV_MODE_IDX},
 	{}
 };
 #else
 static const struct of_device_id MFB_of_ids[] = {
-	{.compatible = "mediatek,mss",},
-	{.compatible = "mediatek,msf",},
-	{.compatible = "mediatek,imgsys_mfb",},
+	{.compatible = "mediatek,mss", .data = (void *)MSS_DEV_NODE_IDX},
+	{.compatible = "mediatek,msf", .data = (void *)MSF_DEV_NODE_IDX},
+	{.compatible = "mediatek,imgsys_mfb", .data = (void *)IMGSYS_DEV_MODE_IDX},
 	{}
 };
 #endif

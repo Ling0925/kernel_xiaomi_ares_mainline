@@ -126,18 +126,18 @@ enum ares_mux_id {
 };
 
 static const struct ares_topck_mux ares_muxes[MUX_MAX] = {
-	/* mdp_sel: parent 7 = mainpll_d4 (546 MHz) or 5 = mainpll_d6 (364 MHz) */
-	[MUX_MDP]   = { 0x020, 0x024, 0x028,  8, 4, 15, 0x04,  5, 5 },
-	/* img1_sel: parent 3 = mainpll_d4 (546 MHz) or 7 = mainpll_d6 (364 MHz) */
-	[MUX_IMG1]  = { 0x020, 0x024, 0x028, 16, 4, 23, 0x04,  6, 7 },
-	/* img2_sel: parent 7 = mainpll_d6 (364 MHz) */
-	[MUX_IMG2]  = { 0x020, 0x024, 0x028, 24, 4, 31, 0x04,  7, 7 },
-	/* ipe_sel: parent 4 = mainpll_d6 (364 MHz) */
-	[MUX_IPE]   = { 0x030, 0x034, 0x038,  0, 4,  7, 0x04,  8, 4 },
-	/* cam_sel: parent 1 = mainpll_d4 (546 MHz) */
+	/* mdp_sel: parent 7 = mainpll_d4 (546 MHz, <= 594 MHz step0) */
+	[MUX_MDP]   = { 0x020, 0x024, 0x028,  8, 4, 15, 0x04,  5, 7 },
+	/* img1_sel: parent 3 = mainpll_d4 (546 MHz, <= 624 MHz step0) */
+	[MUX_IMG1]  = { 0x020, 0x024, 0x028, 16, 4, 23, 0x04,  6, 3 },
+	/* img2_sel: parent 3 = mainpll_d4 (546 MHz, <= 624 MHz step0) */
+	[MUX_IMG2]  = { 0x020, 0x024, 0x028, 24, 4, 31, 0x04,  7, 3 },
+	/* ipe_sel: parent 1 = mainpll_d4 (546 MHz, == 546 MHz step0) */
+	[MUX_IPE]   = { 0x030, 0x034, 0x038,  0, 4,  7, 0x04,  8, 1 },
+	/* cam_sel: parent 1 = mainpll_d4 (546 MHz, <= 624 MHz step0) */
 	[MUX_CAM]   = { 0x030, 0x034, 0x038, 16, 4, 23, 0x04, 10, 1 },
-	/* ccu_sel: parent 1 = mainpll_d4 (546 MHz) or 3 = mainpll_d6 (364 MHz) */
-	[MUX_CCU]   = { 0x030, 0x034, 0x038, 24, 4, 31, 0x04, 11, 3 },
+	/* ccu_sel: parent 2 = mmpll_d6 (458 MHz, <= 499 MHz step0) */
+	[MUX_CCU]   = { 0x030, 0x034, 0x038, 24, 4, 31, 0x04, 11, 2 },
 	/* camtm_sel: parent 2 = univpll_d6_d2 (208 MHz) */
 	[MUX_CAMTM] = { 0x0f0, 0x0f4, 0x0f8, 16, 2, 23, 0x08, 27, 2 },
 };
@@ -571,6 +571,44 @@ static int ares_pd_hw_off(const struct ares_pd_desc *pd)
 	 */
 	if (pd->domain_id == MT6893_POWER_DOMAIN_MDP)
 		return 0;
+
+	/*
+	 * Ensure subsystem SMI LARB / GALS clocks are ungated while asserting
+	 * TOP_AXI_PROT_EN bus protection; gated LARB/GALS clocks block the
+	 * idle-ack handshake (e.g. pd ipe bp[0] timeout).
+	 */
+	switch (pd->domain_id) {
+	case MT6893_POWER_DOMAIN_CAM:
+		if (g_pwr.camsys)
+			writel_relaxed(0x3ffcf, g_pwr.camsys + SUBSYS_CG_CLR);
+		break;
+	case MT6893_POWER_DOMAIN_CAM_RAWA:
+		if (g_pwr.camsys_raw[0])
+			writel_relaxed(0x7, g_pwr.camsys_raw[0] + SUBSYS_CG_CLR);
+		break;
+	case MT6893_POWER_DOMAIN_CAM_RAWB:
+		if (g_pwr.camsys_raw[1])
+			writel_relaxed(0x7, g_pwr.camsys_raw[1] + SUBSYS_CG_CLR);
+		break;
+	case MT6893_POWER_DOMAIN_CAM_RAWC:
+		if (g_pwr.camsys_raw[2])
+			writel_relaxed(0x7, g_pwr.camsys_raw[2] + SUBSYS_CG_CLR);
+		break;
+	case MT6893_POWER_DOMAIN_ISP:
+		if (g_pwr.imgsys[0])
+			writel_relaxed(0x1c7, g_pwr.imgsys[0] + SUBSYS_CG_CLR);
+		break;
+	case MT6893_POWER_DOMAIN_ISP2:
+		if (g_pwr.imgsys[1])
+			writel_relaxed(0x1c7, g_pwr.imgsys[1] + SUBSYS_CG_CLR);
+		break;
+	case MT6893_POWER_DOMAIN_IPE:
+		if (g_pwr.ipesys)
+			writel_relaxed(0x7f, g_pwr.ipesys + SUBSYS_CG_CLR);
+		break;
+	default:
+		break;
+	}
 
 	writel((SPM_PROJECT_CODE << 16) | BIT(0), g_pwr.spm + SPM_POWERON_CONFIG_EN);
 

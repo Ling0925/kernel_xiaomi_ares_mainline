@@ -520,6 +520,12 @@ static int ares_ion_ensure_iova(struct ares_ion_buffer *buf,
 	return ret;
 }
 
+enum ares_cache_op {
+	ARES_CACHE_CLEAN = 0,
+	ARES_CACHE_INVALID,
+	ARES_CACHE_FLUSH,
+};
+
 static void ares_ion_sync_buffer(struct ares_ion_buffer *buf,
 				 enum dma_data_direction dir, bool for_cpu)
 {
@@ -538,6 +544,88 @@ static void ares_ion_sync_buffer(struct ares_ion_buffer *buf,
 			dma_sync_sgtable_for_device(dev, sgt, dir);
 	}
 	mutex_unlock(&buf->lock);
+}
+
+/*
+ * Maintain ARM64 non-coherent DMA <-> CPU cache coherency across all MTK ION
+ * cache sync modes (including FLUSH = clean + invalidate, which previously
+ * only cleaned and left stale CPU cache lines causing black SW-encoded JPEGs).
+ */
+static void ares_ion_cache_sync_buf(struct ares_ion_buffer *buf,
+				    enum ares_cache_op op)
+{
+	struct device *dev = ares_mm_iommu_get_dev();
+	struct sg_table *sgt;
+	struct dma_buf *dmabuf = NULL;
+
+	if (!buf)
+		return;
+
+	mutex_lock(&buf->lock);
+	sgt = buf->is_foreign ? buf->foreign_sgt : &buf->sgt;
+	if (dev && sgt) {
+		switch (op) {
+		case ARES_CACHE_CLEAN:
+			dma_sync_sgtable_for_device(dev, sgt, DMA_TO_DEVICE);
+			break;
+		case ARES_CACHE_INVALID:
+			dma_sync_sgtable_for_cpu(dev, sgt, DMA_FROM_DEVICE);
+			break;
+		case ARES_CACHE_FLUSH:
+			dma_sync_sgtable_for_device(dev, sgt, DMA_TO_DEVICE);
+			dma_sync_sgtable_for_cpu(dev, sgt, DMA_FROM_DEVICE);
+			break;
+		}
+		mutex_unlock(&buf->lock);
+		return;
+	}
+	if (buf->is_foreign && buf->dmabuf)
+		dmabuf = buf->dmabuf;
+	mutex_unlock(&buf->lock);
+
+	if (dmabuf) {
+		if (op == ARES_CACHE_INVALID || op == ARES_CACHE_FLUSH)
+			dma_buf_begin_cpu_access(dmabuf, DMA_BIDIRECTIONAL);
+		if (op == ARES_CACHE_CLEAN || op == ARES_CACHE_FLUSH)
+			dma_buf_end_cpu_access(dmabuf, DMA_BIDIRECTIONAL);
+	}
+}
+
+static void ares_ion_cache_sync_client_all(struct ares_ion_client *clt,
+					   enum ares_cache_op op)
+{
+	struct ares_ion_handle *h;
+	struct ares_ion_buffer **bufs;
+	int id, count = 0, i = 0;
+
+	mutex_lock(&clt->lock);
+	idr_for_each_entry(&clt->handles, h, id) {
+		if (h->buf && (h->buf->flags & ION_FLAG_CACHED || h->buf->is_foreign))
+			count++;
+	}
+	if (!count) {
+		mutex_unlock(&clt->lock);
+		return;
+	}
+	bufs = kvmalloc_array(count, sizeof(*bufs), GFP_KERNEL);
+	if (!bufs) {
+		mutex_unlock(&clt->lock);
+		return;
+	}
+	idr_for_each_entry(&clt->handles, h, id) {
+		if (i < count && h->buf &&
+		    (h->buf->flags & ION_FLAG_CACHED || h->buf->is_foreign)) {
+			kref_get(&h->buf->ref);
+			bufs[i++] = h->buf;
+		}
+	}
+	mutex_unlock(&clt->lock);
+
+	for (count = i, i = 0; i < count; i++) {
+		ares_ion_cache_sync_buf(bufs[i], op);
+		ares_ion_buffer_put(bufs[i]);
+	}
+	kvfree(bufs);
 }
 
 /* ---- dma_buf_ops for /dev/ion allocated buffers ---- */
@@ -884,31 +972,71 @@ static long ares_ion_custom_sys(struct ares_ion_client *clt, unsigned long arg)
 			return -EFAULT;
 		break;
 
-	case ION_SYS_CACHE_SYNC:
-		if (data.cache_sync_param.sync_type == ION_CACHE_CLEAN_ALL ||
-		    data.cache_sync_param.sync_type == ION_CACHE_INVALID_ALL ||
-		    data.cache_sync_param.sync_type == ION_CACHE_FLUSH_ALL)
+	case ION_SYS_CACHE_SYNC: {
+		enum ares_cache_op op;
+		bool is_all = false;
+
+		switch (data.cache_sync_param.sync_type) {
+		case ION_CACHE_CLEAN_BY_RANGE:
+		case ION_CACHE_CLEAN_BY_RANGE_USE_PA:
+			op = ARES_CACHE_CLEAN;
 			break;
-		h = client_find_handle(clt, data.cache_sync_param.handle);
-		if (h) {
-			bool for_cpu = (data.cache_sync_param.sync_type == ION_CACHE_INVALID_BY_RANGE ||
-					data.cache_sync_param.sync_type == ION_CACHE_INVALID_BY_RANGE_USE_PA);
-			ares_ion_sync_buffer(h->buf, DMA_BIDIRECTIONAL, for_cpu);
+		case ION_CACHE_INVALID_BY_RANGE:
+		case ION_CACHE_INVALID_BY_RANGE_USE_PA:
+			op = ARES_CACHE_INVALID;
+			break;
+		case ION_CACHE_FLUSH_BY_RANGE:
+		case ION_CACHE_FLUSH_BY_RANGE_USE_PA:
+			op = ARES_CACHE_FLUSH;
+			break;
+		case ION_CACHE_CLEAN_ALL:
+			op = ARES_CACHE_CLEAN;
+			is_all = true;
+			break;
+		case ION_CACHE_INVALID_ALL:
+			op = ARES_CACHE_INVALID;
+			is_all = true;
+			break;
+		case ION_CACHE_FLUSH_ALL:
+		default:
+			op = ARES_CACHE_FLUSH;
+			is_all = true;
+			break;
 		}
+
+		h = client_find_handle(clt, data.cache_sync_param.handle);
+		if (h)
+			ares_ion_cache_sync_buf(h->buf, op);
+		else if (is_all)
+			ares_ion_cache_sync_client_all(clt, op);
 		break;
+	}
 
 	case ION_SYS_DMA_OP:
+		if (data.dma_param.dma_type == ION_DMA_CACHE_FLUSH_ALL) {
+			h = client_find_handle(clt, data.dma_param.handle);
+			if (h)
+				ares_ion_cache_sync_buf(h->buf, ARES_CACHE_FLUSH);
+			else
+				ares_ion_cache_sync_client_all(clt, ARES_CACHE_FLUSH);
+			break;
+		}
 		h = client_find_handle(clt, data.dma_param.handle);
 		if (h) {
-			enum dma_data_direction dir = DMA_BIDIRECTIONAL;
-			bool for_cpu = (data.dma_param.dma_type == ION_DMA_UNMAP_AREA ||
-					data.dma_param.dma_type == ION_DMA_UNMAP_AREA_VA);
+			if (data.dma_param.dma_type == ION_DMA_FLUSH_BY_RANGE ||
+			    data.dma_param.dma_type == ION_DMA_FLUSH_BY_RANGE_USE_VA) {
+				ares_ion_cache_sync_buf(h->buf, ARES_CACHE_FLUSH);
+			} else {
+				enum dma_data_direction dir = DMA_BIDIRECTIONAL;
+				bool for_cpu = (data.dma_param.dma_type == ION_DMA_UNMAP_AREA ||
+						data.dma_param.dma_type == ION_DMA_UNMAP_AREA_VA);
 
-			if (data.dma_param.dma_dir == ION_DMA_FROM_DEVICE)
-				dir = DMA_FROM_DEVICE;
-			else if (data.dma_param.dma_dir == ION_DMA_TO_DEVICE)
-				dir = DMA_TO_DEVICE;
-			ares_ion_sync_buffer(h->buf, dir, for_cpu);
+				if (data.dma_param.dma_dir == ION_DMA_FROM_DEVICE)
+					dir = DMA_FROM_DEVICE;
+				else if (data.dma_param.dma_dir == ION_DMA_TO_DEVICE)
+					dir = DMA_TO_DEVICE;
+				ares_ion_sync_buffer(h->buf, dir, for_cpu);
+			}
 		}
 		break;
 
@@ -1157,7 +1285,7 @@ static long ares_ion_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 		if (IS_ERR(dmabuf))
 			return PTR_ERR(dmabuf);
 		if (dmabuf->ops == &ares_ion_dmabuf_ops)
-			ares_ion_sync_buffer(dmabuf->priv, DMA_BIDIRECTIONAL, false);
+			ares_ion_cache_sync_buf(dmabuf->priv, ARES_CACHE_FLUSH);
 		else {
 			dma_buf_begin_cpu_access(dmabuf, DMA_BIDIRECTIONAL);
 			dma_buf_end_cpu_access(dmabuf, DMA_BIDIRECTIONAL);

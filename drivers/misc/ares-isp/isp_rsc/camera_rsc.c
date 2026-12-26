@@ -53,6 +53,7 @@
 /* For spm_enable_sodi()/spm_disable_sodi(). */
 /* #include <mach/mt_spm_idle.h> */
 #include <linux/of_address.h>
+#include <linux/of_device.h>
 #include <linux/of_irq.h>
 #include <linux/of_platform.h>
 
@@ -284,14 +285,16 @@ struct RSC_device {
 	int irq;
 };
 
-static struct RSC_device *RSC_devs;
+#define RSC_DEV_NODE_IDX 1
+#define IPESYS_DEV_MODE_IDX 0
+#define RSC_DEV_MAX 2
+
+static struct RSC_device RSC_devs[RSC_DEV_MAX];
 static int nr_RSC_devs;
 static struct cmdq_base       *cmdq_base;
 static struct cmdq_client     *cmdq_clt;
 static s32                    cmdq_event_id;
 /* Get HW modules' base address from device nodes */
-#define RSC_DEV_NODE_IDX 1
-#define IPESYS_DEV_MODE_IDX 0
 
 
 #define ISP_RSC_BASE (RSC_devs[RSC_DEV_NODE_IDX].regs)
@@ -1388,6 +1391,8 @@ static signed int RSC_DumpReg(void)
 #endif
 #if !defined(CONFIG_MTK_LEGACY) && defined(CONFIG_COMMON_CLK) /*CCF*/
 
+static inline void RSC_Reset(void);
+
 static inline void RSC_Prepare_Enable_ccf_clock(void)
 {
 	int ret;
@@ -1401,7 +1406,13 @@ static inline void RSC_Prepare_Enable_ccf_clock(void)
 
 static inline void RSC_Disable_Unprepare_ccf_clock(void)
 {
-	ares_mm_ipesys_cg_disable(0x7f);
+	/*
+	 * Quiesce RSC HW before dropping IPE power ref, and do NOT gate
+	 * shared IPESYS CGs (0x7f) here: FDVT shares IPE, and LARB19/20/GALS
+	 * clocks must stay ungated while ares_pd_hw_off asserts bus-protect.
+	 */
+	if (ISP_RSC_BASE)
+		RSC_Reset();
 	ares_mm_power_put(MT6893_POWER_DOMAIN_IPE);
 }
 #endif
@@ -1537,27 +1548,33 @@ static void RSC_EnableClock(bool En)
  ******************************************************************************/
 static inline void RSC_Reset(void)
 {
-	LOG_INF("- E.");
+	int timeout = 500;
 
-	LOG_INF(" RSC Reset start!\n");
+	LOG_DBG("- E. RSC Reset start!\n");
 	spin_lock(&(RSCInfo.SpinLockRSCRef));
 
 	if (RSCInfo.UserCount > 1) {
 		spin_unlock(&(RSCInfo.SpinLockRSCRef));
-		LOG_INF("Curr UserCount(%d) users exist", RSCInfo.UserCount);
+		LOG_DBG("Curr UserCount(%d) users exist", RSCInfo.UserCount);
 	} else {
 		spin_unlock(&(RSCInfo.SpinLockRSCRef));
 
-		/* Reset RSC flow */
+		if (!ISP_RSC_BASE)
+			return;
+
+		/* Reset RSC flow with bounded timeout */
 		RSC_WR32(RSC_RST_REG, 0x1);
-		while ((RSC_RD32(RSC_RST_REG) & 0x02) != 0x2)
-			LOG_INF("RSC resetting...\n");
+		while ((RSC_RD32(RSC_RST_REG) & 0x02) != 0x2 && --timeout > 0)
+			udelay(10);
+		if (timeout <= 0)
+			LOG_ERR("RSC reset ack timeout (0x%x)\n",
+				RSC_RD32(RSC_RST_REG));
 
 		RSC_WR32(RSC_RST_REG, 0x11);
 		RSC_WR32(RSC_RST_REG, 0x10);
 		RSC_WR32(RSC_RST_REG, 0x0);
 		RSC_WR32(RSC_START_REG, 0);
-		LOG_INF(" RSC Reset end!\n");
+		LOG_DBG("RSC Reset end!\n");
 	}
 }
 
@@ -2003,7 +2020,7 @@ static long RSC_ioctl(struct file *pFile, unsigned int Cmd, unsigned long Param)
 						IrqInfo.UserKey = 0;
 				}
 
-				LOG_INF(
+				LOG_DBG(
 				"IRQ clear(%d), type(%d), userKey(%d), timeout(%d), status(%d)\n",
 					IrqInfo.Clear, IrqInfo.Type,
 					IrqInfo.UserKey, IrqInfo.Timeout,
@@ -2804,6 +2821,10 @@ static signed int RSC_release(struct inode *pInode, struct file *pFile)
 		RSCInfo.UserCount, current->comm, current->pid, current->tgid);
 
 
+	/* Drain queued RSC work before cutting IPE power */
+	if (RSCInfo.wkqueue)
+		flush_workqueue(RSCInfo.wkqueue);
+
 	/* Disable clock. */
 	RSC_EnableClock(MFALSE);
 	LOG_DBG("RSC release g_u4EnableClockCount: %d", g_u4EnableClockCount);
@@ -2949,8 +2970,7 @@ static signed int RSC_probe(struct platform_device *pDev)
 	unsigned char n;
 	unsigned int irq_info[3];
 	struct device *dev = NULL;
-	struct RSC_device *_rsc_dev;
-
+	unsigned long dev_idx;
 
 #ifdef CONFIG_OF
 	struct RSC_device *RSC_dev;
@@ -2966,16 +2986,12 @@ static signed int RSC_probe(struct platform_device *pDev)
 		return -ENXIO;
 	}
 
-	nr_RSC_devs += 1;
-	_rsc_dev = krealloc(RSC_devs, sizeof(struct RSC_device) * nr_RSC_devs,
-								GFP_KERNEL);
-	if (!_rsc_dev) {
-		dev_dbg(&pDev->dev, "Unable to allocate RSC_devs\n");
-		return -ENOMEM;
-	}
-	RSC_devs = _rsc_dev;
+	dev_idx = (unsigned long)of_device_get_match_data(&pDev->dev);
+	if (dev_idx >= RSC_DEV_MAX)
+		return -EINVAL;
 
-	RSC_dev = &(RSC_devs[nr_RSC_devs - 1]);
+	nr_RSC_devs += 1;
+	RSC_dev = &(RSC_devs[dev_idx]);
 	RSC_dev->dev = &pDev->dev;
 
 	/* iomap registers */
@@ -3136,12 +3152,14 @@ static signed int RSC_probe(struct platform_device *pDev)
 #endif
 		seqlock_init(&(rsc_reqs.seqlock));
 
-		/* init cmdq */
+		/* init cmdq from the mediatek,rsc device node regardless of probe order */
 		cmdq_base = NULL;
-		cmdq_base = cmdq_register_device(&pDev->dev);
-		cmdq_clt = cmdq_mbox_create(&pDev->dev, 0);
-		cmdq_event_id =
-			cmdq_dev_get_event(&pDev->dev, "rsc_eof");
+		if (RSC_devs[RSC_DEV_NODE_IDX].dev) {
+			cmdq_base = cmdq_register_device(RSC_devs[RSC_DEV_NODE_IDX].dev);
+			cmdq_clt = cmdq_mbox_create(RSC_devs[RSC_DEV_NODE_IDX].dev, 0);
+			cmdq_event_id =
+				cmdq_dev_get_event(RSC_devs[RSC_DEV_NODE_IDX].dev, "rsc_eof");
+		}
 	}
 
 EXIT:
@@ -3316,8 +3334,8 @@ int RSC_pm_restore_noirq(struct device *device)
 
 
 static const struct of_device_id RSC_of_ids[] = {
-	{.compatible = "mediatek,ipesys_config",},
-	{.compatible = "mediatek,rsc",},
+	{.compatible = "mediatek,ipesys_config", .data = (void *)IPESYS_DEV_MODE_IDX},
+	{.compatible = "mediatek,rsc", .data = (void *)RSC_DEV_NODE_IDX},
 	{}
 };
 #endif
@@ -3849,12 +3867,8 @@ static irqreturn_t ISP_Irq_RSC(signed int Irq, void *DeviceId)
 	queue_work(RSCInfo.wkqueue, &RSCInfo.ScheduleRscWork);
 	#endif
 
-	if (RscStatus & RSC_INT_ST)
-#if 1
-		schedule_work(&logWork);
-#else
-		tasklet_schedule(RSC_tasklet[RSC_IRQ_TYPE_INT_RSC_ST].pRSC_tkt);
-#endif
+	/* Keep ISR quiet during streaming; do not schedule per-frame logWork */
+	(void)logPrint;
 	return IRQ_HANDLED;
 }
 

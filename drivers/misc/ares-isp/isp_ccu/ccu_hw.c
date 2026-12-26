@@ -1204,9 +1204,10 @@ int ccu_sw_hw_reset(void)
 	//check halt is up
 
 	ccu_status = ccu_read_reg(ccu_base, CCU_ST);
-	LOG_INF_MUST("[%s] polling CCU halt(0x%08x)\n", __func__, ccu_status);
+	LOG_DBG("[%s] polling CCU halt/sleep(0x%08x)\n", __func__, ccu_status);
 	duration = 0;
-	while ((ccu_status & 0x100) != 0x100) {
+	/* Accept either CCU_SYS_HALT (bit 8 = 0x100) or CCU_SYS_SLEEP (bit 12 = 0x1000) */
+	while ((ccu_status & 0x1100) == 0) {
 		duration++;
 		if (duration > 1000) {
 			LOG_ERR("[%s] polling halt, 1ms timeout: (0x%08x)\n",
@@ -1216,7 +1217,7 @@ int ccu_sw_hw_reset(void)
 		udelay(10);
 		ccu_status = ccu_read_reg(ccu_base, CCU_ST);
 	}
-	LOG_INF_MUST("[%s] polling CCU halt done(0x%08x)\n",
+	LOG_DBG("[%s] polling CCU halt done(0x%08x)\n",
 		__func__, ccu_status);
 
 	//do SW reset

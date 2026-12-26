@@ -2122,7 +2122,10 @@ static inline void fdvt_prepare_enable_ccf_clock(void)
 
 static inline void fdvt_disable_unprepare_ccf_clock(void)
 {
-	ares_mm_ipesys_cg_disable(0x7f);
+	/*
+	 * Do NOT gate shared IPESYS CGs (0x7f) before power_put: RSC shares
+	 * IPE, and LARB19/20/GALS clocks must stay ungated during bus-protect.
+	 */
 	ares_mm_power_put(MT6893_POWER_DOMAIN_IPE);
 }
 #endif
@@ -2498,10 +2501,10 @@ static signed int fdvt_wait_irq(FDVT_WAIT_IRQ_STRUCT *wait_irq)
 	}
 
 #ifdef FDVT_WAITIRQ_LOG
-	log_inf("before wait_event:Tout(%d), clear(%d), type(%d), IrqStat(0x%08X), WaitStat(0x%08X), usrKey(%d)\n",
+	log_dbg("before wait_event:Tout(%d), clear(%d), type(%d), IrqStat(0x%08X), WaitStat(0x%08X), usrKey(%d)\n",
 		wait_irq->timeout, wait_irq->clear, wait_irq->type,
 	irqStatus, wait_irq->status, wait_irq->user_key);
-	log_inf("before wait_event:ProcID(%d), FdvtIrq(0x%08X), WriteReq(0x%08X), ReadReq(0x%08X), which_req(%d)\n",
+	log_dbg("before wait_event:ProcID(%d), FdvtIrq(0x%08X), WriteReq(0x%08X), ReadReq(0x%08X), which_req(%d)\n",
 		wait_irq->process_id, fdvt_info.irq_info.fdvt_irq_cnt,
 		fdvt_info.write_req_idx, fdvt_info.read_req_idx, which_req);
 #endif
@@ -2604,11 +2607,11 @@ static signed int fdvt_wait_irq(FDVT_WAIT_IRQ_STRUCT *wait_irq)
 		}
 
 #ifdef FDVT_WAITIRQ_LOG
-		log_inf("no timeout:Tout(%d), clr(%d), type(%d), IrqStat(0x%08X), WaitStat(0x%08X), usrKey(%d)\n",
+		log_dbg("no timeout:Tout(%d), clr(%d), type(%d), IrqStat(0x%08X), WaitStat(0x%08X), usrKey(%d)\n",
 			wait_irq->timeout, wait_irq->clear,
 			wait_irq->type, irqStatus, wait_irq->status,
 			wait_irq->user_key);
-		log_inf("no timeout:ProcID(%d),FdvtIrq(0x%08X), WriteReq(0x%08X), ReadReq(0x%08X),which_req(%d)\n",
+		log_dbg("no timeout:ProcID(%d),FdvtIrq(0x%08X), WriteReq(0x%08X), ReadReq(0x%08X),which_req(%d)\n",
 			wait_irq->process_id, fdvt_info.irq_info.fdvt_irq_cnt,
 			fdvt_info.write_req_idx, fdvt_info.read_req_idx,
 			which_req);
@@ -2739,7 +2742,7 @@ static long FDVT_ioctl(struct file *pFile,
 				irq_info.user_key = 0;
 			}
 
-			log_inf(
+			log_dbg(
 			"IRQ clear(%d), type(%d), userKey(%d), timeout(%d), status(%d)\n",
 			irq_info.clear, irq_info.type,
 			irq_info.user_key, irq_info.timeout,
