@@ -329,12 +329,12 @@ int ares_mm_iommu_map_sgt(struct sg_table *sgt, size_t size,
 			  u64 *out_iova)
 {
 	struct gen_pool *pool;
-	struct genpool_data_align align_data;
 	struct scatterlist *sg;
 	unsigned long iova_base, cur_iova;
 	size_t aligned_sz, mapped = 0;
 	unsigned long flags;
 	unsigned int i;
+	bool use_large_pages;
 	int ret = 0;
 
 	if (!g_mmu.initialized || !sgt || !size || !out_iova)
@@ -344,19 +344,18 @@ int ares_mm_iommu_map_sgt(struct sg_table *sgt, size_t size,
 	pool = select_pool(reserve_start, reserve_end);
 
 	/*
-	 * Align IOVA to 1 MB / 64 KB when buffer size qualifies so arm-v7s can
-	 * use L1 1 MB sections and L2 64 KB large pages (up to 256x fewer PTEs).
+	 * Keep 4 KB IOVA packing via gen_pool_alloc() so CCU CtrlBufMva stays
+	 * tightly packed inside its firmware remap window (1 MB alignment pushed
+	 * CtrlBufMva from 0x49467000 to 0x49600000, causing CCU_ASSERT:22).
+	 * Use SZ_4K PTEs for CCU reserve pools and SZ_1M/SZ_64K/SZ_4K for
+	 * pool_main whenever naturally aligned.
 	 */
-	align_data.align = (aligned_sz >= SZ_1M) ? SZ_1M :
-			   (aligned_sz >= SZ_64K) ? SZ_64K : SZ_4K;
-	iova_base = gen_pool_alloc_algo(pool, aligned_sz,
-					gen_pool_first_fit_align, &align_data);
-	if (!iova_base && align_data.align > SZ_4K)
-		iova_base = gen_pool_alloc(pool, aligned_sz);
+	iova_base = gen_pool_alloc(pool, aligned_sz);
 	if (!iova_base) {
 		pr_err("ares_isp_mm: IOVA alloc failed for size %zu\n", aligned_sz);
 		return -ENOMEM;
 	}
+	use_large_pages = (pool == g_mmu.pool_main);
 
 	cur_iova = iova_base;
 	spin_lock_irqsave(&g_mmu.pgt_lock, flags);
@@ -368,7 +367,8 @@ int ares_mm_iommu_map_sgt(struct sg_table *sgt, size_t size,
 		while (off < len && mapped < aligned_sz) {
 			size_t pg_mapped = 0;
 			size_t rem = min(len - off, aligned_sz - mapped);
-			size_t pgsize = ares_iommu_pick_pgsize(cur_iova, pa + off, rem);
+			size_t pgsize = use_large_pages ?
+				ares_iommu_pick_pgsize(cur_iova, pa + off, rem) : SZ_4K;
 			size_t pgcount;
 
 			/*
@@ -376,10 +376,10 @@ int ares_mm_iommu_map_sgt(struct sg_table *sgt, size_t size,
 			 * enough to reach the next 64K/1M boundary so the rest
 			 * of this contiguous sg segment uses larger PTEs.
 			 */
-			if (pgsize == SZ_4K && rem >= SZ_64K) {
+			if (use_large_pages && pgsize == SZ_4K && rem >= SZ_64K) {
 				size_t to_64k = SZ_64K - (cur_iova & (SZ_64K - 1));
 				pgcount = min(rem, to_64k) >> PAGE_SHIFT;
-			} else if (pgsize == SZ_64K && rem >= SZ_1M) {
+			} else if (use_large_pages && pgsize == SZ_64K && rem >= SZ_1M) {
 				size_t to_1m = SZ_1M - (cur_iova & (SZ_1M - 1));
 				pgcount = min(rem, to_1m) >> 16;
 			} else {
