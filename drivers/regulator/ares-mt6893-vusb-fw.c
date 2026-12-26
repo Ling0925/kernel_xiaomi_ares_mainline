@@ -186,6 +186,9 @@ static bool ares_vusb_read_allowed(u32 addr)
 	case MT6359P_RG_LDO_VSRAM_PROC2_EN_ADDR:
 	case MT6359P_DA_VSRAM_PROC2_B_EN_ADDR:
 	case MT6359P_RG_LDO_VSRAM_PROC2_VOSEL_ADDR:
+	case MT6359P_RG_LDO_VCAMIO_EN_ADDR:
+	case MT6359P_DA_VCAMIO_B_EN_ADDR:
+	case MT6359P_RG_VCAMIO_VOSEL_ADDR:
 	case MT6359P_LDO_VCN13_CON0:
 	case MT6359P_LDO_VCN13_MON:
 	case MT6359P_LDO_VCN18_CON0:
@@ -339,6 +342,8 @@ static int ares_vusb_write_locked(struct ares_vusb *vusb, u32 addr, u16 value)
 	    addr != MT6359P_RG_LDO_VSRAM_PROC1_VOSEL_ADDR &&
 	    addr != MT6359P_RG_LDO_VSRAM_PROC2_EN_ADDR &&
 	    addr != MT6359P_RG_LDO_VSRAM_PROC2_VOSEL_ADDR &&
+	    addr != MT6359P_RG_LDO_VCAMIO_EN_ADDR &&
+	    addr != MT6359P_RG_VCAMIO_VOSEL_ADDR &&
 	    addr != MT6359P_LDO_VCN13_CON0 &&
 	    addr != MT6359P_LDO_VCN18_CON0 &&
 	    addr != MT6359P_RG_VCN13_VOSEL_ADDR &&
@@ -823,6 +828,68 @@ static const struct regulator_desc ares_vsram_proc2_desc = {
 	.uV_step = 6250,
 	.ramp_delay = 5000,
 	.enable_time = 240,
+};
+
+static const unsigned int ares_vcamio_voltages[] = {
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1700000, 1800000, 1900000,
+};
+
+static int ares_vcamio_enable(struct regulator_dev *rdev)
+{
+	return ares_vsram_update(rdev, MT6359P_RG_LDO_VCAMIO_EN_ADDR,
+				 BIT(MT6359P_RG_LDO_VCAMIO_EN_SHIFT),
+				 BIT(MT6359P_RG_LDO_VCAMIO_EN_SHIFT));
+}
+
+static int ares_vcamio_disable(struct regulator_dev *rdev)
+{
+	return ares_vsram_update(rdev, MT6359P_RG_LDO_VCAMIO_EN_ADDR,
+				 BIT(MT6359P_RG_LDO_VCAMIO_EN_SHIFT), 0);
+}
+
+static int ares_vcamio_is_enabled(struct regulator_dev *rdev)
+{
+	return ares_vsram_read(rdev, MT6359P_DA_VCAMIO_B_EN_ADDR, BIT(0));
+}
+
+static int ares_vcamio_get_voltage_sel(struct regulator_dev *rdev)
+{
+	int val = ares_vsram_read(rdev, MT6359P_RG_VCAMIO_VOSEL_ADDR,
+				  MT6359_RG_VCAMIO_VOSEL_MASK <<
+				  MT6359_RG_VCAMIO_VOSEL_SHIFT);
+
+	return val < 0 ? val : val >> MT6359_RG_VCAMIO_VOSEL_SHIFT;
+}
+
+static int ares_vcamio_set_voltage_sel(struct regulator_dev *rdev,
+				       unsigned int selector)
+{
+	if (selector < 11 || selector >= ARRAY_SIZE(ares_vcamio_voltages))
+		return -EINVAL;
+	return ares_vsram_update(rdev, MT6359P_RG_VCAMIO_VOSEL_ADDR,
+				 MT6359_RG_VCAMIO_VOSEL_MASK <<
+				 MT6359_RG_VCAMIO_VOSEL_SHIFT,
+				 selector << MT6359_RG_VCAMIO_VOSEL_SHIFT);
+}
+
+static const struct regulator_ops ares_vcamio_ops = {
+	.enable = ares_vcamio_enable,
+	.disable = ares_vcamio_disable,
+	.is_enabled = ares_vcamio_is_enabled,
+	.get_voltage_sel = ares_vcamio_get_voltage_sel,
+	.set_voltage_sel = ares_vcamio_set_voltage_sel,
+	.list_voltage = regulator_list_voltage_table,
+	.map_voltage = regulator_map_voltage_iterate,
+};
+
+static const struct regulator_desc ares_vcamio_desc = {
+	.name = "ares-vcamio",
+	.ops = &ares_vcamio_ops,
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.n_voltages = ARRAY_SIZE(ares_vcamio_voltages),
+	.volt_table = ares_vcamio_voltages,
+	.enable_time = 1290,
 };
 
 struct ares_vcn_registers {
@@ -1418,6 +1485,7 @@ static int ares_vusb_probe(struct platform_device *pdev)
 		} cpu_vsrams[] = {
 			{ "vsram-proc1", &ares_vsram_proc1_desc },
 			{ "vsram-proc2", &ares_vsram_proc2_desc },
+			{ "vcamio", &ares_vcamio_desc },
 		};
 		int i;
 

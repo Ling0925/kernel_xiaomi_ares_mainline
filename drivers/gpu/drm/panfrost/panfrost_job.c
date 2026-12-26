@@ -25,7 +25,7 @@
 
 #define JOB_TIMEOUT_MS 500
 
-static bool disable_flush_reduction = true;
+static bool disable_flush_reduction;
 module_param(disable_flush_reduction, bool, 0644);
 MODULE_PARM_DESC(disable_flush_reduction,
 		 "Disable JS_CONFIG_ENABLE_FLUSH_REDUCTION to force full L2 clean+invalidate on every job");
@@ -41,6 +41,7 @@ struct panfrost_queue_state {
 
 struct panfrost_job_slot {
 	struct panfrost_queue_state queue[NUM_JOB_SLOTS];
+	struct workqueue_struct *submit_wq;
 	spinlock_t job_lock;
 	int irq;
 };
@@ -914,6 +915,14 @@ int panfrost_job_init(struct panfrost_device *pfdev)
 		return -ENOMEM;
 	args.timeout_wq = pfdev->reset.wq;
 
+	js->submit_wq = alloc_workqueue("panfrost-sched",
+					WQ_HIGHPRI | WQ_UNBOUND, 0);
+	if (!js->submit_wq) {
+		destroy_workqueue(pfdev->reset.wq);
+		return -ENOMEM;
+	}
+	args.submit_wq = js->submit_wq;
+
 	for (j = 0; j < NUM_JOB_SLOTS; j++) {
 		js->queue[j].fence_context = dma_fence_context_alloc(1);
 
@@ -932,6 +941,7 @@ err_sched:
 	for (j--; j >= 0; j--)
 		drm_sched_fini(&js->queue[j].sched);
 
+	destroy_workqueue(js->submit_wq);
 	destroy_workqueue(pfdev->reset.wq);
 	return ret;
 }
@@ -948,6 +958,7 @@ void panfrost_job_fini(struct panfrost_device *pfdev)
 	}
 
 	cancel_work_sync(&pfdev->reset.work);
+	destroy_workqueue(js->submit_wq);
 	destroy_workqueue(pfdev->reset.wq);
 }
 

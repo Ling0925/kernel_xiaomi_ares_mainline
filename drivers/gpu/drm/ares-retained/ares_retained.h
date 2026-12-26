@@ -7,6 +7,8 @@
 #include <linux/ktime.h>
 #include <linux/mutex.h>
 #include <linux/of_irq.h>
+#include <linux/spinlock.h>
+#include <drm/drm_vblank.h>
 
 /* Forward declarations from built-in focaltech-spi-ares.c */
 extern void ares_fts_panel_state(bool on);
@@ -27,6 +29,9 @@ struct ares_retained {
 	/* DSI0 IRQ, TE sync, MIPI_TX0 dynamic rate, and RDMA/OVL/DSC diagnostics */
 	int irq;
 	struct completion frame_done;
+	spinlock_t inten_lock;
+	u32 inten_mask;
+	struct drm_crtc *vblank_crtc;
 	u32 irq_status;
 	u64 irq_frames;
 	u64 te_irqs;
@@ -151,9 +156,50 @@ static struct ares_retained *ares_retained_init(struct device *dev,
 	r->panel_on = true;
 	r->panel_fps = 60;
 	r->irq = -1;
+	spin_lock_init(&r->inten_lock);
 	init_completion(&r->frame_done);
 	dev_info(dev, "retained DSI0/DSC top OVL0 layer1 mutex0 fb=%pa\n", &fb);
 	return r;
+}
+
+static void ares_dsi_inten_update(struct ares_retained *r, u32 set_bits, u32 clr_bits)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&r->inten_lock, flags);
+	r->inten_mask = (r->inten_mask & ~clr_bits) | set_bits;
+	writel(r->inten_mask, r->dsi + 0x08);
+	spin_unlock_irqrestore(&r->inten_lock, flags);
+}
+
+static u32 ares_dsi_txrx_desired(struct ares_retained *r, bool want_te)
+{
+	u32 txrx = r->txrx_ctrl_orig ? r->txrx_ctrl_orig : readl(r->dsi + 0x18);
+
+	if (READ_ONCE(r->cklp_off))
+		txrx &= ~BIT(16);
+	if (want_te)
+		txrx |= BIT(9);
+	else
+		txrx &= ~BIT(9);
+	return txrx;
+}
+
+static int ares_retained_enable_vblank(struct ares_retained *r)
+{
+	if (r->irq <= 0 || !r->te_detected || !READ_ONCE(r->te_sync) ||
+	    !READ_ONCE(r->panel_on) || READ_ONCE(r->fault))
+		return -EINVAL;
+
+	/* Clear any stale latched TE_RDY before unmasking IRQ. */
+	writel(~(u32)BIT(2), r->dsi + 0x0c);
+	ares_dsi_inten_update(r, BIT(2), 0);
+	return 0;
+}
+
+static void ares_retained_disable_vblank(struct ares_retained *r)
+{
+	ares_dsi_inten_update(r, 0, BIT(2));
 }
 
 static irqreturn_t ares_dsi_irq(int irq, void *data)
@@ -168,8 +214,13 @@ static irqreturn_t ares_dsi_irq(int irq, void *data)
 	/* MTK DSI_INTSTA is write-0-to-clear; preserve bits we do not handle. */
 	writel(~handled, r->dsi + 0x0c);
 
-	if (handled & BIT(2))
+	if (handled & BIT(2)) {
+		struct drm_crtc *crtc = READ_ONCE(r->vblank_crtc);
+
 		r->te_irqs++;
+		if (crtc && (READ_ONCE(r->inten_mask) & BIT(2)))
+			drm_crtc_handle_vblank(crtc);
+	}
 	if (handled & (BIT(4) | BIT(12) | BIT(14))) {
 		r->irq_status |= handled;
 		complete(&r->frame_done);
@@ -247,8 +298,10 @@ static int ares_retained_idle(struct ares_retained *r)
 
 	if (r->fault)
 		return r->fault;
+	if (likely(!(readl(r->dsi + 0x0c) & BIT(31))))
+		return 0;
 	return readl_poll_timeout(r->dsi + 0x0c, status,
-				 !(status & BIT(31)), 100, 100000);
+				 !(status & BIT(31)), 10, 100000);
 }
 
 static bool ares_retained_dma_idle(struct ares_retained *r)
@@ -269,20 +322,19 @@ static int ares_retained_quiesce(struct ares_retained *r)
 
 	if (ret)
 		return ret;
+	if (likely(ares_retained_dma_idle(r)))
+		return 0;
 	return read_poll_timeout(ares_retained_dma_idle, idle, idle,
-				 100, 100000, false, r);
+				 10, 100000, false, r);
 }
 
 static int ares_retained_frame(struct ares_retained *r)
 {
 	ktime_t t0 = ktime_get();
 	u32 status = 0;
-	u32 txrx_base = r->txrx_ctrl_orig ? r->txrx_ctrl_orig : readl(r->dsi + 0x18);
+	u32 txrx_want;
 	bool use_te = READ_ONCE(r->te_sync);
 	int ret = 0;
-
-	if (READ_ONCE(r->cklp_off))
-		txrx_base &= ~BIT(16);
 
 	if (!r->dsi_active) {
 		/* mtk_dsi_enable(): resume the engine without resetting the PHY. */
@@ -291,17 +343,20 @@ static int ares_retained_frame(struct ares_retained *r)
 	}
 
 	/*
-	 * Enable EXT_TE_EN (BIT 9) only for 0x2c RAMWR frame scanout;
-	 * always cleared right after so DCS commands never hang (mtk_dsi.c:2133).
+	 * Keep EXT_TE_EN (BIT 9) latched during steady-state command-mode
+	 * operation (matching stock mtk_dsi.c:2139) so TE_RDY hardware VSYNC
+	 * IRQs fire continuously; DCS writes clear & restore EXT_TE_EN locally.
 	 */
-	writel(use_te ? (txrx_base | BIT(9)) : (txrx_base & ~BIT(9)),
-	       r->dsi + 0x18);
+	txrx_want = ares_dsi_txrx_desired(r, use_te);
+	if (unlikely(readl(r->dsi + 0x18) != txrx_want))
+		writel(txrx_want, r->dsi + 0x18);
 
 	if (READ_ONCE(r->dsc_force_commit))
 		writel(readl(r->dsc + 0x200) | BIT(1), r->dsc + 0x200);
 
 	/* Order buffer/configuration writes before starting display DMA. */
 	wmb();
+	/* Never clear BIT(2) TE_RDY here so hardware VSYNC IRQs are never lost. */
 	writel(~(u32)(BIT(1) | BIT(4) | BIT(12) | BIT(14)), r->dsi + 0x0c);
 	writel(0, r->mutex + 0x08);
 	writel(1, r->mutex + 0x20);
@@ -314,27 +369,34 @@ static int ares_retained_frame(struct ares_retained *r)
 
 		r->irq_status = 0;
 		reinit_completion(&r->frame_done);
-		writel(BIT(4) | BIT(12) | BIT(14), r->dsi + 0x08);
+		ares_dsi_inten_update(r, BIT(4) | BIT(12) | BIT(14), 0);
 		writel(0, r->dsi + 0x00);
 		writel(1, r->dsi + 0x00);
 
 		left = wait_for_completion_timeout(&r->frame_done,
 						   msecs_to_jiffies(use_te ? 45 : 100));
 		if (!left && use_te) {
+			struct drm_crtc *crtc = READ_ONCE(r->vblank_crtc);
+
 			/* Fail-safe: if TE never pulsed, release EXT_TE_EN immediately. */
-			writel(txrx_base & ~BIT(9), r->dsi + 0x18);
+			writel(ares_dsi_txrx_desired(r, false), r->dsi + 0x18);
 			WRITE_ONCE(r->te_sync, false);
 			pr_warn("ares-lk-drm: TE wait timed out; disabling te_sync\n");
+			if (crtc && (READ_ONCE(r->inten_mask) & BIT(2))) {
+				ares_dsi_inten_update(r, 0, BIT(2));
+				drm_crtc_handle_vblank(crtc);
+			}
 			left = wait_for_completion_timeout(&r->frame_done,
 							   msecs_to_jiffies(60));
 		}
-		writel(0, r->dsi + 0x08);
+		ares_dsi_inten_update(r, 0, BIT(4) | BIT(12) | BIT(14));
 		status = r->irq_status;
 		if (left) {
-			u32 busy;
+			u32 busy = readl(r->dsi + 0x0c);
 
-			ret = readl_poll_timeout(r->dsi + 0x0c, busy,
-						 !(busy & BIT(31)), 10, 40000);
+			if (unlikely(busy & BIT(31)))
+				ret = readl_poll_timeout(r->dsi + 0x0c, busy,
+							 !(busy & BIT(31)), 10, 40000);
 			if (!ret)
 				r->irq_frames++;
 		} else {
@@ -351,7 +413,7 @@ static int ares_retained_frame(struct ares_retained *r)
 					 (status & BIT(4)) && !(status & BIT(31)),
 					 50, use_te ? 45000 : 100000);
 		if (ret && use_te) {
-			writel(txrx_base & ~BIT(9), r->dsi + 0x18);
+			writel(ares_dsi_txrx_desired(r, false), r->dsi + 0x18);
 			WRITE_ONCE(r->te_sync, false);
 			pr_warn("ares-lk-drm: TE poll timed out; disabling te_sync\n");
 			ret = readl_poll_timeout(r->dsi + 0x0c, status,
@@ -360,27 +422,23 @@ static int ares_retained_frame(struct ares_retained *r)
 		}
 	}
 
-	/* Always clear EXT_TE_EN after frame scanout so DCS commands stay safe. */
-	if (use_te)
-		writel(txrx_base & ~BIT(9), r->dsi + 0x18);
-
 	/* Latch sticky RDMA0 underflow (BIT 4/3), OVL0 errors, and DSC INTSTA */
 	{
 		u32 r_int = readl(r->rdma + 0x04);
 		u32 o_int = readl(r->ovl[0] + 0x08);
 		u32 d_int = readl(r->dsc + 0x08);
 
-		if (r_int & (BIT(3) | BIT(4))) {
+		if (unlikely(r_int & (BIT(3) | BIT(4)))) {
 			r->rdma_underflows++;
 			r->last_rdma_int = r_int;
 			writel(0, r->rdma + 0x04);
 		}
-		if (o_int & (BIT(2) | BIT(3) | GENMASK(13, 4))) {
+		if (unlikely(o_int & (BIT(2) | BIT(3) | GENMASK(13, 4)))) {
 			r->ovl_errors++;
 			r->last_ovl_int = o_int;
 			writel(0, r->ovl[0] + 0x08);
 		}
-		if (d_int & (BIT(1) | BIT(2) | BIT(3))) {
+		if (unlikely(d_int & (BIT(1) | BIT(2) | BIT(3)))) {
 			r->dsc_errors++;
 			r->last_dsc_int = d_int;
 			writel(d_int, r->dsc + 0x0c);
@@ -405,7 +463,8 @@ static int ares_retained_frame(struct ares_retained *r)
 static int ares_retained_dcs_write_locked(struct ares_retained *r,
 					  const u8 *data, size_t len)
 {
-	u32 txrx_base = r->txrx_ctrl_orig ? r->txrx_ctrl_orig : readl(r->dsi + 0x18);
+	bool restore_te = READ_ONCE(r->te_sync) && r->panel_on &&
+			  !(len == 1 && (data[0] == 0x10 || data[0] == 0x28));
 	u32 status;
 	int ret;
 
@@ -415,11 +474,9 @@ static int ares_retained_dcs_write_locked(struct ares_retained *r,
 		writel(readl(r->dsi + 0x10) | BIT(1), r->dsi + 0x10);
 		r->dsi_active = true;
 	}
-	if (READ_ONCE(r->cklp_off))
-		txrx_base &= ~BIT(16);
 	/* EXT_TE_EN must be 0 during DCS commands (mtk_dsi.c:2133). */
-	writel(txrx_base & ~BIT(9), r->dsi + 0x18);
-	writel(0, r->dsi + 0x08);
+	writel(ares_dsi_txrx_desired(r, false), r->dsi + 0x18);
+	ares_dsi_inten_update(r, 0, BIT(4) | BIT(12) | BIT(14));
 	writel(~(u32)(BIT(1) | BIT(4) | BIT(12) | BIT(14)), r->dsi + 0x0c);
 
 	if (len == 1) {
@@ -449,11 +506,13 @@ static int ares_retained_dcs_write_locked(struct ares_retained *r,
 	writel(1, r->dsi + 0x00);
 	ret = readl_poll_timeout(r->dsi + 0x0c, status,
 				 (status & BIT(1)) && !(status & BIT(31)),
-				 50, 100000);
+				 20, 100000);
 	if (!ret && (status & (BIT(12) | BIT(14))))
 		ret = -EIO;
 	if (!ret)
 		ret = ares_retained_quiesce(r);
+	if (restore_te)
+		writel(ares_dsi_txrx_desired(r, true), r->dsi + 0x18);
 	return ret;
 }
 
@@ -803,6 +862,8 @@ static int ares_retained_panel(struct ares_retained *r, bool on)
 		(void)ares_retained_apply_panel_fps_locked(r, r->panel_fps);
 		if (r->brightness > 0)
 			ares_retained_send_brightness_locked(r, r->brightness);
+		if (READ_ONCE(r->te_sync))
+			writel(ares_dsi_txrx_desired(r, true), r->dsi + 0x18);
 	} else {
 		ares_fts_panel_state(false);
 		ret = ares_retained_dcs_cmd0_locked(r, 0x28); /* DISPOFF */
@@ -876,8 +937,12 @@ static int ares_retained_scanout(struct ares_retained *r, u32 address,
 	if (ret)
 		goto out;
 	ret = ares_retained_frame(r);
-	if (!ret)
-		ret = ares_retained_quiesce(r);
+	if (!ret && unlikely(!ares_retained_dma_idle(r))) {
+		bool idle;
+
+		ret = read_poll_timeout(ares_retained_dma_idle, idle, idle,
+					10, 100000, false, r);
+	}
 	if (!ret) {
 		r->frames++;
 		r->scanout_address = address;

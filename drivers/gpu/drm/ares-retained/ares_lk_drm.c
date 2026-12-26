@@ -838,6 +838,37 @@ static void ares_crtc_panel(struct drm_crtc *crtc, struct drm_atomic_state *stat
 	drm_dev_exit(idx);
 }
 
+static int ares_crtc_enable_vblank(struct drm_crtc *crtc)
+{
+	struct ares_lk_device *sdev = container_of(crtc->dev, struct ares_lk_device, sysfb.dev);
+
+	return ares_retained_enable_vblank(sdev->retained);
+}
+
+static void ares_crtc_disable_vblank(struct drm_crtc *crtc)
+{
+	struct ares_lk_device *sdev = container_of(crtc->dev, struct ares_lk_device, sysfb.dev);
+
+	ares_retained_disable_vblank(sdev->retained);
+}
+
+static void ares_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_state *state)
+{
+	struct drm_pending_vblank_event *event;
+	unsigned long flags;
+
+	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+	event = crtc->state->event;
+	if (event) {
+		crtc->state->event = NULL;
+		if (drm_dev_has_vblank(crtc->dev) && drm_crtc_vblank_get(crtc) == 0)
+			drm_crtc_arm_vblank_event(crtc, event);
+		else
+			drm_crtc_send_vblank_event(crtc, event);
+	}
+	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+}
+
 static void ares_crtc_enable(struct drm_crtc *crtc, struct drm_atomic_state *state)
 {
 	struct ares_lk_device *sdev = container_of(crtc->dev, struct ares_lk_device, sysfb.dev);
@@ -849,6 +880,10 @@ static void ares_crtc_enable(struct drm_crtc *crtc, struct drm_atomic_state *sta
 	if (!old_crtc_state || !old_crtc_state->active)
 		ares_crtc_panel(crtc, state, true);
 	(void)ares_retained_set_panel_fps(sdev->retained, target_fps);
+	if (drm_dev_has_vblank(crtc->dev)) {
+		drm_calc_timestamping_constants(crtc, &new_crtc_state->mode);
+		drm_crtc_vblank_on(crtc);
+	}
 }
 
 static void ares_crtc_disable(struct drm_crtc *crtc, struct drm_atomic_state *state)
@@ -858,6 +893,8 @@ static void ares_crtc_disable(struct drm_crtc *crtc, struct drm_atomic_state *st
 	/* Seamless 60Hz <-> 120Hz mode switch keeps display powered on */
 	if (new_crtc_state && new_crtc_state->active)
 		return;
+	if (drm_dev_has_vblank(crtc->dev))
+		drm_crtc_vblank_off(crtc);
 	ares_crtc_panel(crtc, state, false);
 }
 
@@ -887,12 +924,15 @@ static int ares_crtc_check(struct drm_crtc *crtc, struct drm_atomic_state *state
 static const struct drm_crtc_helper_funcs ares_lk_crtc_helper_funcs = {
 	.mode_valid = ares_crtc_mode_valid,
 	.atomic_check = ares_crtc_check,
+	.atomic_flush = ares_crtc_atomic_flush,
 	.atomic_enable = ares_crtc_enable,
 	.atomic_disable = ares_crtc_disable,
 };
 
 static const struct drm_crtc_funcs ares_lk_crtc_funcs = {
 	DRM_SYSFB_CRTC_FUNCS,
+	.enable_vblank = ares_crtc_enable_vblank,
+	.disable_vblank = ares_crtc_disable_vblank,
 	.destroy = drm_crtc_cleanup,
 };
 
@@ -1195,6 +1235,15 @@ static struct ares_lk_device *ares_lk_device_create(struct drm_driver *drv,
 	if (ret)
 		return ERR_PTR(ret);
 
+	/* Wire hardware TE_RDY IRQ to real DRM vblank for phase-locked SurfaceFlinger VSync. */
+	if (sdev->retained->irq > 0 && sdev->retained->te_detected) {
+		ret = drm_vblank_init(dev, 1);
+		if (ret)
+			drm_warn(dev, "drm_vblank_init failed: %d; falling back to fake vblank\n", ret);
+		else
+			WRITE_ONCE(sdev->retained->vblank_crtc, crtc);
+	}
+
 	drm_mode_config_reset(dev);
 
 	{
@@ -1288,6 +1337,10 @@ static void ares_lk_remove(struct platform_device *pdev)
 	struct drm_device *dev = &sdev->sysfb.dev;
 
 	drm_atomic_helper_shutdown(dev);
+	if (sdev->retained) {
+		ares_retained_disable_vblank(sdev->retained);
+		WRITE_ONCE(sdev->retained->vblank_crtc, NULL);
+	}
 	ares_scanout_flush(sdev, true);
 	if (sdev->scanout_worker) {
 		kthread_destroy_worker(sdev->scanout_worker);

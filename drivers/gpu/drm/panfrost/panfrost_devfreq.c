@@ -76,7 +76,7 @@ static int panfrost_devfreq_get_dev_status(struct device *dev,
 
 	dev_dbg(pfdev->dev, "busy %lu total %lu %lu %% freq %lu MHz\n",
 		status->busy_time, status->total_time,
-		status->busy_time / (status->total_time / 100),
+		status->total_time >= 100 ? status->busy_time / (status->total_time / 100) : 0,
 		status->current_frequency / 1000 / 1000);
 
 	return 0;
@@ -84,7 +84,7 @@ static int panfrost_devfreq_get_dev_status(struct device *dev,
 
 static struct devfreq_dev_profile panfrost_devfreq_profile = {
 	.timer = DEVFREQ_TIMER_DELAYED,
-	.polling_ms = 20, /* ~1.2 frames at 60 Hz for responsive UI ramp */
+	.polling_ms = 10, /* sub-frame polling for instant UI/gaming GPU ramp */
 	.target = panfrost_devfreq_target,
 	.get_dev_status = panfrost_devfreq_get_dev_status,
 };
@@ -198,9 +198,9 @@ int panfrost_devfreq_init(struct panfrost_device *pfdev)
 
 	/*
 	 * Setup default thresholds for the simple_ondemand governor.
-	 * Tuned lower for responsive Android 60 Hz UI scrolling on Mali-G77.
+	 * Tuned aggressively for sub-frame UI/gaming ramp on Mali-G77 MC9.
 	 */
-	pfdevfreq->gov_data.upthreshold = 20;
+	pfdevfreq->gov_data.upthreshold = 15;
 	pfdevfreq->gov_data.downdifferential = 5;
 
 	devfreq = devm_devfreq_add_device(dev, &panfrost_devfreq_profile,

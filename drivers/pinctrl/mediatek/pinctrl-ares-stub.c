@@ -56,6 +56,8 @@ struct ares_pinctrl {
 	struct mtk_eint eint;
 	void __iomem *eint_base;
 	void __iomem *iocfg_tm;
+	void __iomem *iocfg_rm;
+	void __iomem *iocfg_rm_11c2;
 };
 
 static void __iomem *ares_bank_reg(struct ares_pinctrl *priv,
@@ -135,6 +137,7 @@ static const unsigned int mtkaif_out[] = { 216, 217 };
 static const unsigned int mtkaif_in[] = { 218, 219 };
 static const unsigned int mtkaif_out_34[] = { 196 };
 static const unsigned int mtkaif_in_34[] = { 199 };
+static const unsigned int irtx_pwm_pins[] = { 135 };
 
 #define ARES_MUX_GROUP(n, p) { n, p, ARRAY_SIZE(p) }
 static const struct {
@@ -147,14 +150,17 @@ static const struct {
 	ARES_MUX_GROUP("mtkaif-in", mtkaif_in),
 	ARES_MUX_GROUP("mtkaif-out-ch34", mtkaif_out_34),
 	ARES_MUX_GROUP("mtkaif-in-ch34", mtkaif_in_34),
+	ARES_MUX_GROUP("irtx-pwm", irtx_pwm_pins),
 };
 
 static const char * const mtkaif_group_names[] = {
 	"mtkaif-clock", "mtkaif-out", "mtkaif-in",
-	"mtkaif-out-ch34", "mtkaif-in-ch34",
+	"mtkaif-out-ch34", "mtkaif-in-ch34", "irtx-pwm",
 };
 
-static const char * const mtkaif_funcs[] = { "mtkaif-idle", "mtkaif-active" };
+static const char * const mtkaif_funcs[] = {
+	"mtkaif-idle", "mtkaif-active", "irtx-idle", "irtx-active",
+};
 
 static int ares_get_groups_count(struct pinctrl_dev *pctldev)
 {
@@ -188,7 +194,8 @@ static int ares_dt_node_to_map(struct pinctrl_dev *pctldev,
 	*map = NULL;
 	*num_maps = 0;
 	/* All other retained vendor states keep the existing no-op behavior. */
-	if (!of_device_is_compatible(np_config, "xiaomi,ares-mtkaif-mux"))
+	if (!of_device_is_compatible(np_config, "xiaomi,ares-mtkaif-mux") &&
+	    !of_device_is_compatible(np_config, "xiaomi,ares-irtx-mux"))
 		return 0;
 
 	ret = of_property_read_string(np_config, "groups", &group);
@@ -247,11 +254,19 @@ static int ares_set_mux(struct pinctrl_dev *pctldev, unsigned int selector,
 	for (i = 0; i < mtkaif_groups[group].count; i++) {
 		unsigned int pin = mtkaif_groups[group].pins[i];
 
-		/* Match vendor input direction when returning to GPIO mode. */
-		if (!selector)
-			writel(BIT(pin % 32),
-			       ares_bank_reg(priv, GPIO_DIR, pin) + 8);
-		ares_gpio_set_mode(priv, pin, selector);
+		if (selector == 2) {
+			/* irtx-idle: GPIO135 output-low */
+			ares_gpio_dir_out(&priv->gc, pin, 0);
+		} else if (selector == 3) {
+			/* irtx-active: GPIO135 mode 1 (PWM_0) */
+			ares_gpio_set_mode(priv, pin, 1);
+		} else {
+			/* Match vendor input direction when returning to GPIO mode. */
+			if (!selector)
+				writel(BIT(pin % 32),
+				       ares_bank_reg(priv, GPIO_DIR, pin) + 8);
+			ares_gpio_set_mode(priv, pin, selector);
+		}
 	}
 	return 0;
 }
@@ -319,6 +334,33 @@ static const struct irq_domain_ops ares_irq_ops = {
 	.xlate	= ares_irq_xlate,
 };
 
+static bool ares_eint_allowed(unsigned long hwirq)
+{
+	switch (hwirq) {
+	case 4:		/* gamekey hall_left */
+	case 5:		/* gamekey hall_right */
+	case 11:	/* st21nfc IRQ */
+	case 15:	/* fingerprint IRQ */
+	case 21:	/* focaltech touch IRQ */
+	case 22:	/* aw8697 haptic IRQ */
+	case 24:	/* mt6360 PMIC IRQ */
+	case 111:	/* gamekey key_left */
+	case 112:	/* gamekey key_right */
+		return true;
+	default:
+		return false;
+	}
+}
+
+static int ares_gpio_to_irq(struct gpio_chip *gc, unsigned int offset)
+{
+	struct ares_pinctrl *priv = gpiochip_get_data(gc);
+
+	if (!priv->eint.domain || !ares_eint_allowed(offset))
+		return -ENXIO;
+	return irq_create_mapping(priv->eint.domain, offset);
+}
+
 static int ares_eint_gpio(void *data, unsigned long hwirq,
 			  unsigned int *pin, struct gpio_chip **chip)
 {
@@ -327,8 +369,7 @@ static int ares_eint_gpio(void *data, unsigned long hwirq,
 	/* Virtual PMIC EINT 222 has no physical GPIO pin. */
 	if (hwirq == 222)
 		return -EOPNOTSUPP;
-	/* Real GPIO EINTs: 15 (fingerprint), 21 (touch), 24 (MT6360). */
-	if (hwirq != 15 && hwirq != 21 && hwirq != 24)
+	if (!ares_eint_allowed(hwirq))
 		return -EINVAL;
 	*pin = hwirq;
 	*chip = &priv->gc;
@@ -350,16 +391,59 @@ static int ares_eint_input(void *data, unsigned long hwirq)
 
 	if (hwirq == 222)
 		return 0;
-	if (hwirq == 15) {
-		ares_gpio_dir_in(&priv->gc, hwirq);
-		return 0;
-	}
-	if (hwirq != 21 && hwirq != 24)
+	if (!ares_eint_allowed(hwirq))
 		return -EINVAL;
+
 	ares_gpio_dir_in(&priv->gc, hwirq);
-	/* MT6893 IOCFG_TM: GPIO18..25 IES bits 10..17, shared SMT bit 1. */
-	writel(BIT(hwirq - 8), priv->iocfg_tm + 0x54);
-	writel(BIT(1), priv->iocfg_tm + 0xf4);
+
+	switch (hwirq) {
+	case 4:
+	case 5:
+		/* IOCFG_BM (0x11d10000): IES 0x60 bit 16/17, SMT 0xf0 bit 7, bias-disable */
+		if (priv->iocfg_rm) {
+			u32 bit = BIT(12 + hwirq);
+
+			writel(bit, priv->iocfg_rm + 0x64);
+			writel(bit, priv->iocfg_rm + 0xa8);
+			writel(bit, priv->iocfg_rm + 0x88);
+			writel(BIT(7), priv->iocfg_rm + 0xf4);
+		}
+		break;
+	case 111:
+	case 112:
+		/* IOCFG_BM (0x11d10000): IES 0x60 bit 24/26, SMT 0xf0 bit 8, pull-up */
+		if (priv->iocfg_rm) {
+			u32 bit = (hwirq == 111) ? BIT(24) : BIT(26);
+
+			writel(bit, priv->iocfg_rm + 0x64);
+			writel(bit, priv->iocfg_rm + 0xa4);
+			writel(bit, priv->iocfg_rm + 0x88);
+			writel(BIT(8), priv->iocfg_rm + 0xf4);
+		}
+		break;
+	case 11:
+	case 15:
+		/* IOCFG_RM (0x11c20000): IES 0x20 bit 10/14, SMT 0x90 bit 4 */
+		if (priv->iocfg_rm_11c2) {
+			writel(BIT(hwirq - 1), priv->iocfg_rm_11c2 + 0x24);
+			writel(BIT(4), priv->iocfg_rm_11c2 + 0x94);
+		}
+		break;
+	case 21:
+	case 22:
+	case 24:
+		/* IOCFG_TM (0x11f30000): GPIO18..25 IES bits 10..17, shared SMT bit 1 */
+		writel(BIT(hwirq - 8), priv->iocfg_tm + 0x54);
+		writel(BIT(1), priv->iocfg_tm + 0xf4);
+		if (hwirq == 22) {
+			/* AW8697 IRQ pull-up */
+			writel(BIT(14), priv->iocfg_tm + 0x94);
+			writel(BIT(14), priv->iocfg_tm + 0x78);
+		}
+		break;
+	default:
+		break;
+	}
 	return 0;
 }
 
@@ -471,12 +555,18 @@ static int ares_pinctrl_probe(struct platform_device *pdev)
 	priv->gc.direction_output = ares_gpio_dir_out;
 	priv->gc.get = ares_gpio_get;
 	priv->gc.set = ares_gpio_set;
+	priv->gc.to_irq = ares_gpio_to_irq;
 	priv->gc.can_sleep = false;
 	priv->gc.of_gpio_n_cells = 2;
 
 	ret = devm_gpiochip_add_data(dev, &priv->gc, priv);
 	if (ret)
 		return dev_err_probe(dev, ret, "gpiochip_add\n");
+
+	priv->iocfg_rm = devm_platform_ioremap_resource_byname(pdev, "iocfg-rm");
+	if (IS_ERR(priv->iocfg_rm))
+		priv->iocfg_rm = NULL;
+	priv->iocfg_rm_11c2 = devm_ioremap(dev, 0x11c20000UL, 0x1000);
 
 	if (of_property_read_bool(dev->of_node, "xiaomi,ares-pmic-touch")) {
 		ret = ares_eint_init(pdev, priv);
@@ -489,15 +579,50 @@ static int ares_pinctrl_probe(struct platform_device *pdev)
 			return dev_err_probe(dev, -ENOMEM, "irq_domain\n");
 	}
 
-	if (of_property_read_bool(dev->of_node, "xiaomi,ares-battery-i2c9")) {
-		void __iomem *iocfg_rm;
-
-		iocfg_rm = devm_platform_ioremap_resource_byname(pdev, "iocfg-rm");
-		if (IS_ERR(iocfg_rm))
-			return PTR_ERR(iocfg_rm);
-		writel(BIT(4) | BIT(14), iocfg_rm + 0x74);
+	if (of_property_read_bool(dev->of_node, "xiaomi,ares-battery-i2c9") &&
+	    priv->iocfg_rm) {
+		writel(BIT(4) | BIT(14), priv->iocfg_rm + 0x74);
 		ares_gpio_set_mode(priv, 120, 1);
 		ares_gpio_set_mode(priv, 121, 1);
+	}
+
+	if (of_property_read_bool(dev->of_node, "xiaomi,ares-i2c-pads")) {
+		if (priv->iocfg_rm) {
+			/*
+			 * IOCFG_BM (0x11d10000):
+			 *   I2C2 (GPIO141/142): IES/PU/PD bits 0/10, SMT bits 11/19
+			 *   I2C4 (GPIO139/140): IES/PU/PD bits 1/11, SMT bits 12/20
+			 *   I2C7 (GPIO124/125): IES/PU/PD bits 2/12, SMT bits 13/21
+			 *   I2C8 (GPIO122/123): IES/PU/PD bits 3/13, SMT bits 14/22
+			 */
+			u32 bm_mask = BIT(0) | BIT(10) | BIT(1) | BIT(11) |
+				      BIT(2) | BIT(12) | BIT(3) | BIT(13);
+			u32 bm_smt = BIT(11) | BIT(19) | BIT(12) | BIT(20) |
+				     BIT(13) | BIT(21) | BIT(14) | BIT(22);
+
+			writel(bm_mask, priv->iocfg_rm + 0xb4);
+			writel(bm_mask, priv->iocfg_rm + 0x98);
+			writel(bm_mask, priv->iocfg_rm + 0x74);
+			writel(bm_smt, priv->iocfg_rm + 0xf4);
+			ares_gpio_set_mode(priv, 122, 1);
+			ares_gpio_set_mode(priv, 123, 1);
+			ares_gpio_set_mode(priv, 124, 1);
+			ares_gpio_set_mode(priv, 125, 1);
+			ares_gpio_set_mode(priv, 139, 1);
+			ares_gpio_set_mode(priv, 140, 1);
+			ares_gpio_set_mode(priv, 141, 1);
+			ares_gpio_set_mode(priv, 142, 1);
+		}
+		if (priv->iocfg_tm) {
+			/* I2C6 (GPIO200/201): PU/PD bits 24/27, IES bits 4/7, SMT bits 11/14 */
+			writel(BIT(24) | BIT(27), priv->iocfg_tm + 0x94);
+			writel(BIT(24) | BIT(27), priv->iocfg_tm + 0x78);
+			writel(BIT(4) | BIT(7), priv->iocfg_tm + 0x64);
+			writel(BIT(11) | BIT(14), priv->iocfg_tm + 0xf4);
+			ares_gpio_set_mode(priv, 200, 1);
+			ares_gpio_set_mode(priv, 201, 1);
+		}
+		dev_info(dev, "I2C2/4/6/7/8 pads and EINT4/5/11/15/21/22/24/111/112 enabled\n");
 	}
 
 	platform_set_drvdata(pdev, priv);
