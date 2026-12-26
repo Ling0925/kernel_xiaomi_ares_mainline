@@ -666,15 +666,40 @@ static void ares_scanout_flush(struct ares_lk_device *sdev, bool drop_queued)
 			sdev->queued_valid = false;
 		}
 		spin_unlock_irqrestore(&sdev->scanout_lock, flags);
-		if (dropped_staged)
-			drm_framebuffer_put(dropped_staged);
-		if (dropped_fb)
-			drm_framebuffer_put(dropped_fb);
-		if (dropped_ev)
-			ares_send_vblank_event(&sdev->crtc, dropped_ev);
 	}
+	/* Always wait for any in-flight scanout (DSI_DONE + dma_idle) before signaling dropped_ev. */
 	if (sdev->scanout_worker)
 		kthread_flush_work(&sdev->scanout_work);
+	if (dropped_staged)
+		drm_framebuffer_put(dropped_staged);
+	if (dropped_fb)
+		drm_framebuffer_put(dropped_fb);
+	if (dropped_ev)
+		ares_send_vblank_event(&sdev->crtc, dropped_ev);
+}
+
+struct ares_sof_ctx {
+	struct ares_lk_device *sdev;
+	struct drm_pending_vblank_event *ev;
+};
+
+static void ares_scanout_on_sof(void *data)
+{
+	struct ares_sof_ctx *ctx = data;
+	struct ares_lk_device *sdev = ctx->sdev;
+	struct drm_pending_vblank_event *ev = ctx->ev;
+
+	ctx->ev = NULL;
+	/*
+	 * Previous frame is already DSI_DONE + dma_idle and OVL0 is now reading
+	 * pending_fb; swap scanout_fb and emit OUT_FENCE at SOF (TE + ~30 us)
+	 * matching stock 4.14 EVENT_DSI0_SOF so SF PresentFence is on-time while
+	 * keeping the new scanout_fb protected until the next frame's SOF.
+	 */
+	ares_release_scanout(sdev);
+	sdev->scanout_fb = sdev->pending_fb;
+	sdev->pending_fb = NULL;
+	ares_send_vblank_event(&sdev->crtc, ev);
 }
 
 static void ares_scanout_work_fn(struct kthread_work *work)
@@ -685,6 +710,7 @@ static void ares_scanout_work_fn(struct kthread_work *work)
 	for (;;) {
 		struct drm_framebuffer *fb = NULL;
 		struct drm_pending_vblank_event *ev = NULL;
+		struct ares_sof_ctx sof_ctx;
 		u32 addr = 0, pitch = 0, format = 0;
 		bool opaque = true;
 		unsigned long flags;
@@ -718,19 +744,22 @@ static void ares_scanout_work_fn(struct kthread_work *work)
 		}
 
 		sdev->pending_fb = fb;
-		ret = ares_retained_scanout(sdev->retained, addr, pitch, format, opaque);
+		sof_ctx.sdev = sdev;
+		sof_ctx.ev = ev;
+		ret = ares_retained_scanout(sdev->retained, addr, pitch, format,
+					    opaque, ares_scanout_on_sof, &sof_ctx);
 		if (!ret) {
-			ares_release_scanout(sdev);
-			sdev->scanout_fb = sdev->pending_fb;
-			sdev->pending_fb = NULL;
-			/*
-			 * Signal OUT_FENCE & flip_done ONLY AFTER DSI_DONE + dma_idle
-			 * so HWC/Panfrost can never reuse an active scanout buffer.
-			 */
-			ares_send_vblank_event(&sdev->crtc, ev);
+			if (unlikely(sof_ctx.ev)) {
+				ares_release_scanout(sdev);
+				sdev->scanout_fb = sdev->pending_fb;
+				sdev->pending_fb = NULL;
+				ares_send_vblank_event(&sdev->crtc, sof_ctx.ev);
+				sof_ctx.ev = NULL;
+			}
 		} else {
 			ares_latch_fault(sdev, ret);
-			ares_fail_vblank_event(&sdev->sysfb.dev, ev, ret);
+			if (sof_ctx.ev)
+				ares_fail_vblank_event(&sdev->sysfb.dev, sof_ctx.ev, ret);
 			drm_err_once(&sdev->sysfb.dev,
 				     "retained DSI frame failed: %d; scanout stopped\n", ret);
 		}
@@ -919,12 +948,24 @@ static void ares_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_stat
 	struct drm_framebuffer *old_fb = NULL;
 	bool has_staged = false;
 	bool need_sync = false;
+	bool need_drain = false;
 	unsigned long flags;
 
 	spin_lock_irqsave(&crtc->dev->event_lock, flags);
 	event = crtc->state->event;
 	crtc->state->event = NULL;
 	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+
+	/*
+	 * If a previous queued frame is still waiting for an in-flight scanout
+	 * to finish, flush the worker first so we never signal a superseded
+	 * OUT_FENCE while the active scanout buffer is still being read by OVL0.
+	 */
+	spin_lock_irqsave(&sdev->scanout_lock, flags);
+	need_drain = sdev->staged_valid && sdev->queued_valid && sdev->scanout_worker;
+	spin_unlock_irqrestore(&sdev->scanout_lock, flags);
+	if (unlikely(need_drain))
+		kthread_flush_work(&sdev->scanout_work);
 
 	spin_lock_irqsave(&sdev->scanout_lock, flags);
 	if (sdev->staged_valid) {
@@ -985,13 +1026,16 @@ static void ares_crtc_enable(struct drm_crtc *crtc, struct drm_atomic_state *sta
 
 static void ares_crtc_disable(struct drm_crtc *crtc, struct drm_atomic_state *state)
 {
+	struct ares_lk_device *sdev = container_of(crtc->dev, struct ares_lk_device, sysfb.dev);
 	struct drm_crtc_state *new_crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
+	bool seamless = new_crtc_state && new_crtc_state->active;
 
-	/* Seamless 60Hz <-> 120Hz mode switch keeps display powered on */
-	if (new_crtc_state && new_crtc_state->active)
-		return;
+	ares_scanout_flush(sdev, !seamless);
 	if (drm_dev_has_vblank(crtc->dev))
 		drm_crtc_vblank_off(crtc);
+	/* Seamless 60Hz <-> 120Hz mode switch keeps display powered on */
+	if (seamless)
+		return;
 	ares_crtc_panel(crtc, state, false);
 }
 
