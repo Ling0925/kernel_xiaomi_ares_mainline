@@ -21,6 +21,7 @@
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
+#include <linux/workqueue.h>
 
 #include "ares_isp_mm.h"
 
@@ -301,6 +302,7 @@ struct ares_ion_buffer {
 	bool sgt_dma_mapped;
 	/* Foreign dma_buf (when imported via ION_IOC_IMPORT from gralloc/dma_heap) */
 	bool is_foreign;
+	struct list_head foreign_link;
 	struct dma_buf *dmabuf;
 	struct dma_buf_attachment *foreign_attach;
 	struct sg_table *foreign_sgt;
@@ -331,6 +333,89 @@ struct ares_ion_client {
 };
 
 static const struct dma_buf_ops ares_ion_dmabuf_ops;
+
+/*
+ * Global registry of foreign dma_bufs (e.g. MiniGBM GraphicBuffers backed by
+ * ares-lk-drm / dma-heap). Stock MTK BaseImageBufferHeap::helpMapPhyAddrIon()
+ * calls ion_import() -> ION_MM_GET_IOVA -> ion_free() immediately and expects
+ * the MVA to stay valid for the lifetime of the underlying dma_buf.
+ *
+ * Keying by struct dma_buf * ensures all importers (/dev/ion ION_IOC_IMPORT,
+ * ares_mm_ion_import_fd, ares_mm_ion_fd_to_iova) share a single persistent
+ * IOVA, and a 1s reaper unmaps/releases entries once all external holders close
+ * the dma_buf (kref == 1 && file_count(dmabuf->file) == 1).
+ */
+static DEFINE_MUTEX(g_foreign_lock);
+static LIST_HEAD(g_foreign_list);
+static void ares_foreign_reap_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(g_foreign_reap_work, ares_foreign_reap_fn);
+
+static void ares_ion_buffer_put(struct ares_ion_buffer *buf);
+
+static void ares_foreign_reap_fn(struct work_struct *work)
+{
+	LIST_HEAD(reap_list);
+	struct ares_ion_buffer *buf, *tmp;
+	bool has_more;
+
+	mutex_lock(&g_foreign_lock);
+	list_for_each_entry_safe(buf, tmp, &g_foreign_list, foreign_link) {
+		if (kref_read(&buf->ref) == 1 && buf->dmabuf &&
+		    buf->dmabuf->file && file_count(buf->dmabuf->file) == 1) {
+			list_del_init(&buf->foreign_link);
+			list_add_tail(&buf->foreign_link, &reap_list);
+		}
+	}
+	has_more = !list_empty(&g_foreign_list);
+	mutex_unlock(&g_foreign_lock);
+
+	list_for_each_entry_safe(buf, tmp, &reap_list, foreign_link) {
+		struct dma_buf *dmabuf = buf->dmabuf;
+
+		list_del_init(&buf->foreign_link);
+		ares_ion_buffer_put(buf);
+		if (dmabuf)
+			dma_buf_put(dmabuf);
+	}
+
+	if (has_more)
+		schedule_delayed_work(&g_foreign_reap_work, HZ);
+}
+
+static struct ares_ion_buffer *ares_foreign_get_or_create(struct dma_buf *dmabuf)
+{
+	struct ares_ion_buffer *buf;
+
+	mutex_lock(&g_foreign_lock);
+	list_for_each_entry(buf, &g_foreign_list, foreign_link) {
+		if (buf->dmabuf == dmabuf) {
+			kref_get(&buf->ref);
+			mutex_unlock(&g_foreign_lock);
+			return buf;
+		}
+	}
+
+	buf = kzalloc(sizeof(*buf), GFP_KERNEL);
+	if (!buf) {
+		mutex_unlock(&g_foreign_lock);
+		return ERR_PTR(-ENOMEM);
+	}
+
+	kref_init(&buf->ref);     /* registry ref */
+	kref_get(&buf->ref);      /* caller ref */
+	mutex_init(&buf->lock);
+	INIT_LIST_HEAD(&buf->foreign_link);
+	buf->size = dmabuf->size;
+	buf->is_foreign = true;
+	buf->dmabuf = dmabuf;
+	buf->module_id = -1;
+
+	get_dma_buf(dmabuf);      /* registry pin (dropped after detach in reaper) */
+	list_add_tail(&buf->foreign_link, &g_foreign_list);
+	schedule_delayed_work(&g_foreign_reap_work, HZ);
+	mutex_unlock(&g_foreign_lock);
+	return buf;
+}
 
 static void ares_ion_buffer_free_kref(struct kref *kref)
 {
@@ -1041,18 +1126,12 @@ static long ares_ion_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 			buf = dmabuf->priv;
 			id = client_add_handle(clt, buf, dmabuf);
 		} else {
-			/* Foreign dma_buf (e.g. Android 17 gralloc / dma_heap GraphicBuffer) */
-			buf = kzalloc(sizeof(*buf), GFP_KERNEL);
-			if (!buf) {
+			/* Foreign dma_buf (e.g. Android 17 MiniGBM / dma_heap GraphicBuffer) */
+			buf = ares_foreign_get_or_create(dmabuf);
+			if (IS_ERR(buf)) {
 				dma_buf_put(dmabuf);
-				return -ENOMEM;
+				return PTR_ERR(buf);
 			}
-			kref_init(&buf->ref);
-			mutex_init(&buf->lock);
-			buf->size = dmabuf->size;
-			buf->is_foreign = true;
-			buf->dmabuf = dmabuf;
-			buf->module_id = -1;
 			id = client_add_handle(clt, buf, dmabuf);
 			ares_ion_buffer_put(buf);
 		}
@@ -1160,36 +1239,26 @@ struct ares_ion_kref *ares_mm_ion_import_fd(int fd, u64 reserve_start,
 		ref->iova = buf->iova;
 		ref->own_iova = false;
 	} else {
-		struct device *dev = ares_mm_iommu_get_dev();
+		struct ares_ion_buffer *buf;
 
-		ref->attach = dma_buf_attach(dmabuf, dev);
-		if (IS_ERR(ref->attach)) {
-			ret = PTR_ERR(ref->attach);
+		buf = ares_foreign_get_or_create(dmabuf);
+		if (IS_ERR(buf)) {
+			ret = PTR_ERR(buf);
 			dma_buf_put(dmabuf);
 			kfree(ref);
 			return ERR_PTR(ret);
 		}
-		ref->sgt = dma_buf_map_attachment_unlocked(ref->attach,
-							   DMA_BIDIRECTIONAL);
-		if (IS_ERR(ref->sgt)) {
-			ret = PTR_ERR(ref->sgt);
-			dma_buf_detach(dmabuf, ref->attach);
-			dma_buf_put(dmabuf);
-			kfree(ref);
-			return ERR_PTR(ret);
-		}
-		ret = ares_mm_iommu_map_sgt(ref->sgt, ref->size,
-					    reserve_start, reserve_end,
-					    &ref->iova);
+		ret = ares_ion_ensure_iova(buf, reserve_start, reserve_end);
 		if (ret) {
-			dma_buf_unmap_attachment_unlocked(ref->attach, ref->sgt,
-							  DMA_BIDIRECTIONAL);
-			dma_buf_detach(dmabuf, ref->attach);
+			ares_ion_buffer_put(buf);
 			dma_buf_put(dmabuf);
 			kfree(ref);
 			return ERR_PTR(ret);
 		}
-		ref->own_iova = true;
+		ref->iova = buf->iova;
+		ref->own_iova = false;
+		/* ref->dmabuf keeps file_count >= 2 so reaper cannot evict buf */
+		ares_ion_buffer_put(buf);
 	}
 
 	return ref;
@@ -1236,10 +1305,23 @@ int ares_mm_ion_fd_to_iova(int fd, u64 *out_iova, size_t *out_size)
 		}
 		dma_buf_put(dmabuf);
 		return ret;
-	}
+	} else {
+		struct ares_ion_buffer *buf = ares_foreign_get_or_create(dmabuf);
 
-	dma_buf_put(dmabuf);
-	return -ENODEV;
+		if (IS_ERR(buf)) {
+			dma_buf_put(dmabuf);
+			return PTR_ERR(buf);
+		}
+		ret = ares_ion_ensure_iova(buf, 0, 0);
+		if (!ret) {
+			*out_iova = buf->iova;
+			if (out_size)
+				*out_size = buf->size;
+		}
+		ares_ion_buffer_put(buf);
+		dma_buf_put(dmabuf);
+		return ret;
+	}
 }
 EXPORT_SYMBOL_GPL(ares_mm_ion_fd_to_iova);
 
@@ -1331,7 +1413,24 @@ int ares_mm_ion_init(void)
 
 void ares_mm_ion_exit(void)
 {
+	LIST_HEAD(reap_list);
+	struct ares_ion_buffer *buf, *tmp;
+
 	misc_deregister(&ares_ion_misc);
+	cancel_delayed_work_sync(&g_foreign_reap_work);
+
+	mutex_lock(&g_foreign_lock);
+	list_splice_init(&g_foreign_list, &reap_list);
+	mutex_unlock(&g_foreign_lock);
+
+	list_for_each_entry_safe(buf, tmp, &reap_list, foreign_link) {
+		struct dma_buf *dmabuf = buf->dmabuf;
+
+		list_del_init(&buf->foreign_link);
+		ares_ion_buffer_put(buf);
+		if (dmabuf)
+			dma_buf_put(dmabuf);
+	}
 }
 
 /* ---- Module entry point for ares_isp_mm.ko ---- */

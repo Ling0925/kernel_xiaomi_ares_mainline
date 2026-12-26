@@ -175,8 +175,16 @@ static irqreturn_t ares_iommu_isr(int irq, void *dev_id)
 		regval = readl_relaxed(hw->base + REG_MMU1_INT_ID);
 	}
 
-	pr_warn_ratelimited("ares_isp_mm: iommu%d fault st=0x%x va=0x%x pa=0x%x id=0x%x\n",
-			    m4u_id, int_state, fault_va, fault_pa, regval);
+	{
+		u64 iova = ((u64)(fault_va & GENMASK(31, 12))) |
+			   ((u64)((fault_va & GENMASK(11, 9)) >> 9) << 32);
+
+		pr_warn_ratelimited("ares_isp_mm: iommu%d fault st=0x%x iova=0x%llx (%s L%u) pa=0x%x id=0x%x(tf=0x%x)\n",
+				    m4u_id, int_state, iova,
+				    (fault_va & BIT(1)) ? "W" : "R",
+				    (u32)(fault_va & 1U),
+				    fault_pa, regval, regval & 0xffc);
+	}
 
 	/* Clear interrupt and invalidate TLB */
 	regval = readl_relaxed(hw->base + REG_MMU_INT_CONTROL0);
