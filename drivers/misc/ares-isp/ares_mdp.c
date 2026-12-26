@@ -336,6 +336,7 @@ struct ares_rb_slot {
 
 struct ares_mdp_job {
 	u64 id;
+	struct file *owner;
 	u64 engine_flag;
 	u64 conflict_mask;
 	bool inorder;
@@ -355,7 +356,6 @@ struct ares_mdp_job {
 	/* FIFO engine-conflict & INORDER scheduling */
 	struct list_head pending_node;
 	/* Execution state */
-	struct work_struct work;
 	struct completion done;
 	int status;
 };
@@ -364,12 +364,10 @@ struct ares_mdp_state {
 	struct mutex lock;
 	struct mutex rb_lock;
 	spinlock_t eng_lock;
-	wait_queue_head_t eng_wq;
 	struct list_head pending_list;
 	u64 active_engines;
 	struct idr jobs;
 	struct ares_rb_slot rb[ARES_MAX_RB_SLOTS];
-	struct workqueue_struct *wq;
 	struct cmdqDTSDataStruct dts_cache;
 	u32 mutex_mask;
 	ares_mdp_clk_cb_t isp_clk_on;
@@ -498,79 +496,68 @@ static void mdp_job_power_off(struct ares_mdp_job *job)
 	}
 }
 
-static void mdp_job_enqueue_pending(struct ares_mdp_job *job)
+static void mdp_dispatch_pending(void);
+
+static void mdp_job_gce_done_cb(void *arg, int status)
+{
+	struct ares_mdp_job *job = arg;
+	unsigned long flags;
+
+	job->status = status;
+	if (status == -ETIMEDOUT)
+		pr_err("ares_mdp_cmdq: job %llu timeout eng=0x%llx inorder=%d prio=%u cmd_sz=%zu\n",
+		       job->id, job->engine_flag, job->inorder,
+		       job->priority, job->pkt ? job->pkt->cmd_size : 0);
+
+	spin_lock_irqsave(&g_mdp.eng_lock, flags);
+	g_mdp.active_engines &= ~job->conflict_mask;
+	spin_unlock_irqrestore(&g_mdp.eng_lock, flags);
+
+	/* Immediately kick next ready job straight from ISR (zero kworker hop!) */
+	mdp_dispatch_pending();
+	complete(&job->done);
+}
+
+static void mdp_dispatch_pending(void)
+{
+	struct ares_mdp_job *job, *tmp;
+	unsigned long flags;
+	u64 blocked_mask;
+
+	spin_lock_irqsave(&g_mdp.eng_lock, flags);
+	blocked_mask = g_mdp.active_engines;
+	list_for_each_entry_safe(job, tmp, &g_mdp.pending_list, pending_node) {
+		if (!(blocked_mask & job->conflict_mask)) {
+			int ret = ares_gce_submit_async(job->pkt, job->priority, 2000,
+							mdp_job_gce_done_cb, job);
+			if (ret == 0) {
+				list_del_init(&job->pending_node);
+				g_mdp.active_engines |= job->conflict_mask;
+				blocked_mask |= job->conflict_mask;
+				continue;
+			}
+			if (ret == -EBUSY)
+				break;
+			/* Unexpected submit error: fail job immediately */
+			list_del_init(&job->pending_node);
+			job->status = ret;
+			complete(&job->done);
+			continue;
+		}
+		/* Preserve FIFO order against earlier conflicting / INORDER jobs */
+		blocked_mask |= job->conflict_mask;
+	}
+	spin_unlock_irqrestore(&g_mdp.eng_lock, flags);
+}
+
+static void mdp_job_submit_direct(struct ares_mdp_job *job)
 {
 	unsigned long flags;
 
 	spin_lock_irqsave(&g_mdp.eng_lock, flags);
 	list_add_tail(&job->pending_node, &g_mdp.pending_list);
 	spin_unlock_irqrestore(&g_mdp.eng_lock, flags);
-}
-
-static bool mdp_job_can_run_locked(struct ares_mdp_job *job)
-{
-	struct ares_mdp_job *pos;
-
-	if (g_mdp.active_engines & job->conflict_mask)
-		return false;
-
-	/* Preserve FIFO order against earlier conflicting / INORDER jobs */
-	list_for_each_entry(pos, &g_mdp.pending_list, pending_node) {
-		if (pos == job)
-			break;
-		if (pos->conflict_mask & job->conflict_mask)
-			return false;
-	}
-	return true;
-}
-
-static void mdp_job_acquire_engines(struct ares_mdp_job *job)
-{
-	unsigned long flags;
-
-	spin_lock_irqsave(&g_mdp.eng_lock, flags);
-	while (!mdp_job_can_run_locked(job)) {
-		spin_unlock_irqrestore(&g_mdp.eng_lock, flags);
-		wait_event(g_mdp.eng_wq, ({
-			bool ready;
-			unsigned long f2;
-
-			spin_lock_irqsave(&g_mdp.eng_lock, f2);
-			ready = mdp_job_can_run_locked(job);
-			spin_unlock_irqrestore(&g_mdp.eng_lock, f2);
-			ready;
-		}));
-		spin_lock_irqsave(&g_mdp.eng_lock, flags);
-	}
-	list_del_init(&job->pending_node);
-	g_mdp.active_engines |= job->conflict_mask;
-	spin_unlock_irqrestore(&g_mdp.eng_lock, flags);
-}
-
-static void mdp_job_release_engines(struct ares_mdp_job *job)
-{
-	unsigned long flags;
-
-	spin_lock_irqsave(&g_mdp.eng_lock, flags);
-	g_mdp.active_engines &= ~job->conflict_mask;
-	spin_unlock_irqrestore(&g_mdp.eng_lock, flags);
-	wake_up_all(&g_mdp.eng_wq);
-}
-
-static void mdp_job_work(struct work_struct *work)
-{
-	struct ares_mdp_job *job = container_of(work, struct ares_mdp_job, work);
-
-	mdp_job_acquire_engines(job);
-	mdp_job_power_on(job);
-	job->status = ares_gce_exec_sync(job->pkt, job->priority, 2000);
-	if (job->status == -ETIMEDOUT)
-		pr_err("ares_mdp_cmdq: job %llu timeout eng=0x%llx inorder=%d prio=%u cmd_sz=%zu\n",
-		       job->id, job->engine_flag, job->inorder,
-		       job->priority, job->pkt ? job->pkt->cmd_size : 0);
-	mdp_job_power_off(job);
-	mdp_job_release_engines(job);
-	complete(&job->done);
+	mdp_dispatch_pending();
 }
 
 static void mdp_job_destroy(struct ares_mdp_job *job)
@@ -921,6 +908,7 @@ static long ares_mdp_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 			kfree(job);
 			return -ENOMEM;
 		}
+		job->owner = file;
 		job->inorder = !!(sub.engine_flag & ARES_ENG_INORDER_BIT);
 		job->engine_flag = sub.engine_flag & ~ARES_ENG_INORDER_BIT;
 		job->conflict_mask = (job->inorder || !job->engine_flag) ?
@@ -928,7 +916,6 @@ static long ares_mdp_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 		job->priority = sub.priority;
 		INIT_LIST_HEAD(&job->pending_node);
 		init_completion(&job->done);
-		INIT_WORK(&job->work, mdp_job_work);
 
 		ret = mdp_translate_meta_list(job,
 			(struct op_meta __user *)(uintptr_t)sub.metas,
@@ -985,8 +972,8 @@ static long ares_mdp_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 		job->id = (u64)id;
 		sub.job_id = job->id;
 
-		mdp_job_enqueue_pending(job);
-		queue_work(g_mdp.wq, &job->work);
+		mdp_job_power_on(job);
+		mdp_job_submit_direct(job);
 
 		if (copy_to_user((void __user *)arg, &sub, sizeof(sub)))
 			return -EFAULT;
@@ -1008,6 +995,7 @@ static long ares_mdp_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 			return -EINVAL;
 
 		wait_for_completion(&job->done);
+		mdp_job_power_off(job);
 		status = job->status;
 
 		if (w.read_v1_result.count && w.read_v1_result.ret_values && job->rb_v1_va) {
@@ -1088,6 +1076,7 @@ static long ares_mdp_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 		}
 		ares_gce_pkt_append_raw(job->pkt, kbuf, cmd_req->blockSize);
 		vfree(kbuf);
+		job->owner = file;
 		job->inorder = !!(cmd_req->engineFlag & ARES_ENG_INORDER_BIT);
 		job->engine_flag = cmd_req->engineFlag & ~ARES_ENG_INORDER_BIT;
 		job->conflict_mask = (job->inorder || !job->engine_flag) ?
@@ -1095,19 +1084,13 @@ static long ares_mdp_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 		job->priority = cmd_req->priority;
 		INIT_LIST_HEAD(&job->pending_node);
 		init_completion(&job->done);
-		INIT_WORK(&job->work, mdp_job_work);
 
 		if (cmd == CMDQ_IOCTL_EXEC_COMMAND) {
-			mdp_job_enqueue_pending(job);
-			mdp_job_acquire_engines(job);
 			mdp_job_power_on(job);
-			ret = ares_gce_exec_sync(job->pkt, job->priority, 2000);
-			if (ret == -ETIMEDOUT)
-				pr_err("ares_mdp_cmdq: sync job timeout eng=0x%llx inorder=%d prio=%u cmd_sz=%zu\n",
-				       job->engine_flag, job->inorder,
-				       job->priority, job->pkt->cmd_size);
+			mdp_job_submit_direct(job);
+			wait_for_completion(&job->done);
+			ret = job->status;
 			mdp_job_power_off(job);
-			mdp_job_release_engines(job);
 			mdp_job_destroy(job);
 			return ret;
 		}
@@ -1121,8 +1104,8 @@ static long ares_mdp_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 		}
 		job->id = (u64)id;
 		job_req.hJob = job->id;
-		mdp_job_enqueue_pending(job);
-		queue_work(g_mdp.wq, &job->work);
+		mdp_job_power_on(job);
+		mdp_job_submit_direct(job);
 		if (copy_to_user((void __user *)arg, &job_req, sizeof(job_req)))
 			return -EFAULT;
 		return 0;
@@ -1143,6 +1126,7 @@ static long ares_mdp_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 			return -EINVAL;
 
 		wait_for_completion(&job->done);
+		mdp_job_power_off(job);
 		status = job->status;
 		res.engineFlag = job->engine_flag;
 		mdp_job_destroy(job);
@@ -1159,8 +1143,36 @@ static long ares_mdp_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 	}
 }
 
+static int ares_mdp_release(struct inode *inode, struct file *file)
+{
+	struct ares_mdp_job *job;
+	int id;
+
+	/* Drain and release any un-waited jobs if userspace exited abruptly */
+	for (;;) {
+		struct ares_mdp_job *orphan = NULL;
+
+		mutex_lock(&g_mdp.lock);
+		idr_for_each_entry(&g_mdp.jobs, job, id) {
+			if (job->owner == file) {
+				idr_remove(&g_mdp.jobs, id);
+				orphan = job;
+				break;
+			}
+		}
+		mutex_unlock(&g_mdp.lock);
+		if (!orphan)
+			break;
+		wait_for_completion(&orphan->done);
+		mdp_job_power_off(orphan);
+		mdp_job_destroy(orphan);
+	}
+	return 0;
+}
+
 static const struct file_operations ares_mdp_fops = {
 	.owner          = THIS_MODULE,
+	.release        = ares_mdp_release,
 	.unlocked_ioctl = ares_mdp_ioctl,
 	.compat_ioctl   = ares_mdp_ioctl,
 };
@@ -1456,7 +1468,6 @@ static int __init ares_mdp_cmdq_init(void)
 	mutex_init(&g_mdp.lock);
 	mutex_init(&g_mdp.rb_lock);
 	spin_lock_init(&g_mdp.eng_lock);
-	init_waitqueue_head(&g_mdp.eng_wq);
 	INIT_LIST_HEAD(&g_mdp.pending_list);
 	g_mdp.active_engines = 0;
 	idr_init(&g_mdp.jobs);
@@ -1467,15 +1478,9 @@ static int __init ares_mdp_cmdq_init(void)
 
 	ares_mdp_init_dts_cache();
 
-	g_mdp.wq = alloc_workqueue("ares-mdp-gce", WQ_HIGHPRI | WQ_UNBOUND, 16);
-	if (!g_mdp.wq) {
-		ret = -ENOMEM;
-		goto err_gce;
-	}
-
 	ret = misc_register(&ares_mdp_misc);
 	if (ret)
-		goto err_wq;
+		goto err_gce;
 
 	ret = misc_register(&ares_mdp_sync_misc);
 	if (ret)
@@ -1486,8 +1491,6 @@ static int __init ares_mdp_cmdq_init(void)
 
 err_mdp:
 	misc_deregister(&ares_mdp_misc);
-err_wq:
-	destroy_workqueue(g_mdp.wq);
 err_gce:
 	ares_gce_exit();
 	return ret;
@@ -1499,8 +1502,6 @@ static void __exit ares_mdp_cmdq_exit(void)
 
 	misc_deregister(&ares_mdp_sync_misc);
 	misc_deregister(&ares_mdp_misc);
-	if (g_mdp.wq)
-		destroy_workqueue(g_mdp.wq);
 	for (i = 0; i < ARES_MAX_RB_SLOTS; i++) {
 		if (g_mdp.rb[i].used && g_mdp.rb[i].va)
 			dma_free_coherent(ares_gce_get_dev(),

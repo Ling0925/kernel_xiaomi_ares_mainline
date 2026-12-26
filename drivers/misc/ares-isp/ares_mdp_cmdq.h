@@ -65,6 +65,10 @@ int ares_gce_pkt_wfe(struct ares_gce_pkt *pkt, u16 event, u32 wfe_flags);
 int ares_gce_pkt_append_raw(struct ares_gce_pkt *pkt, const void *buf, size_t bytes);
 int ares_gce_pkt_finalize(struct ares_gce_pkt *pkt);
 
+typedef void (*ares_gce_cb_t)(void *arg, int status);
+
+int ares_gce_submit_async(struct ares_gce_pkt *pkt, u32 prio, int timeout_ms,
+			  ares_gce_cb_t cb, void *cb_arg);
 int ares_gce_exec_sync(struct ares_gce_pkt *pkt, u32 prio, int timeout_ms);
 int ares_gce_lookup_event(const char *dts_name);
 s32 ares_gce_lookup_subsys(u32 pa);

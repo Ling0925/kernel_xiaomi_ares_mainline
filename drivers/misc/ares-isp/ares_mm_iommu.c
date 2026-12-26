@@ -18,6 +18,7 @@
 #include <linux/of.h>
 #include <linux/of_irq.h>
 #include <linux/platform_device.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 
@@ -291,11 +292,44 @@ static struct gen_pool *pool_for_iova(u64 iova)
 	return g_mmu.pool_main;
 }
 
+static size_t ares_iommu_pick_pgsize(unsigned long iova, phys_addr_t pa,
+				     size_t rem)
+{
+	if (rem >= SZ_1M && IS_ALIGNED(iova | pa, SZ_1M))
+		return SZ_1M;
+	if (rem >= SZ_64K && IS_ALIGNED(iova | pa, SZ_64K))
+		return SZ_64K;
+	return SZ_4K;
+}
+
+static void ares_iommu_unmap_range_locked(unsigned long iova, size_t size)
+{
+	struct iommu_iotlb_gather gather = { .queued = true };
+	unsigned long cur = iova;
+	size_t rem = size;
+
+	while (rem >= SZ_4K) {
+		size_t pgsize;
+
+		if (rem >= SZ_1M && IS_ALIGNED(cur, SZ_1M))
+			pgsize = SZ_1M;
+		else if (rem >= SZ_64K && IS_ALIGNED(cur, SZ_64K))
+			pgsize = SZ_64K;
+		else
+			pgsize = SZ_4K;
+
+		g_mmu.iop->unmap_pages(g_mmu.iop, cur, pgsize, 1, &gather);
+		cur += pgsize;
+		rem -= pgsize;
+	}
+}
+
 int ares_mm_iommu_map_sgt(struct sg_table *sgt, size_t size,
 			  u64 reserve_start, u64 reserve_end,
 			  u64 *out_iova)
 {
 	struct gen_pool *pool;
+	struct genpool_data_align align_data;
 	struct scatterlist *sg;
 	unsigned long iova_base, cur_iova;
 	size_t aligned_sz, mapped = 0;
@@ -308,7 +342,17 @@ int ares_mm_iommu_map_sgt(struct sg_table *sgt, size_t size,
 
 	aligned_sz = PAGE_ALIGN(size);
 	pool = select_pool(reserve_start, reserve_end);
-	iova_base = gen_pool_alloc(pool, aligned_sz);
+
+	/*
+	 * Align IOVA to 1 MB / 64 KB when buffer size qualifies so arm-v7s can
+	 * use L1 1 MB sections and L2 64 KB large pages (up to 256x fewer PTEs).
+	 */
+	align_data.align = (aligned_sz >= SZ_1M) ? SZ_1M :
+			   (aligned_sz >= SZ_64K) ? SZ_64K : SZ_4K;
+	iova_base = gen_pool_alloc_algo(pool, aligned_sz,
+					gen_pool_first_fit_align, &align_data);
+	if (!iova_base && align_data.align > SZ_4K)
+		iova_base = gen_pool_alloc(pool, aligned_sz);
 	if (!iova_base) {
 		pr_err("ares_isp_mm: IOVA alloc failed for size %zu\n", aligned_sz);
 		return -ENOMEM;
@@ -324,10 +368,28 @@ int ares_mm_iommu_map_sgt(struct sg_table *sgt, size_t size,
 		while (off < len && mapped < aligned_sz) {
 			size_t pg_mapped = 0;
 			size_t rem = min(len - off, aligned_sz - mapped);
-			size_t pgcount = rem >> PAGE_SHIFT;
+			size_t pgsize = ares_iommu_pick_pgsize(cur_iova, pa + off, rem);
+			size_t pgcount;
+
+			/*
+			 * If currently on 4K/64K only due to alignment, step just
+			 * enough to reach the next 64K/1M boundary so the rest
+			 * of this contiguous sg segment uses larger PTEs.
+			 */
+			if (pgsize == SZ_4K && rem >= SZ_64K) {
+				size_t to_64k = SZ_64K - (cur_iova & (SZ_64K - 1));
+				pgcount = min(rem, to_64k) >> PAGE_SHIFT;
+			} else if (pgsize == SZ_64K && rem >= SZ_1M) {
+				size_t to_1m = SZ_1M - (cur_iova & (SZ_1M - 1));
+				pgcount = min(rem, to_1m) >> 16;
+			} else {
+				pgcount = rem / pgsize;
+			}
+			if (!pgcount)
+				pgcount = 1;
 
 			ret = g_mmu.iop->map_pages(g_mmu.iop, cur_iova,
-						   pa + off, PAGE_SIZE, pgcount,
+						   pa + off, pgsize, pgcount,
 						   IOMMU_READ | IOMMU_WRITE,
 						   GFP_ATOMIC, &pg_mapped);
 			if (ret || !pg_mapped) {
@@ -348,8 +410,7 @@ int ares_mm_iommu_map_sgt(struct sg_table *sgt, size_t size,
 
 err_unmap:
 	if (mapped)
-		g_mmu.iop->unmap_pages(g_mmu.iop, iova_base, PAGE_SIZE,
-				       mapped >> PAGE_SHIFT, NULL);
+		ares_iommu_unmap_range_locked(iova_base, mapped);
 	spin_unlock_irqrestore(&g_mmu.pgt_lock, flags);
 	gen_pool_free(pool, iova_base, aligned_sz);
 	pr_err("ares_isp_mm: map_pages failed (%d) at iova=0x%lx\n", ret, cur_iova);
@@ -368,8 +429,7 @@ void ares_mm_iommu_unmap(u64 iova, size_t size)
 
 	aligned_sz = PAGE_ALIGN(size);
 	spin_lock_irqsave(&g_mmu.pgt_lock, flags);
-	g_mmu.iop->unmap_pages(g_mmu.iop, (unsigned long)iova, PAGE_SIZE,
-			       aligned_sz >> PAGE_SHIFT, NULL);
+	ares_iommu_unmap_range_locked((unsigned long)iova, aligned_sz);
 	spin_unlock_irqrestore(&g_mmu.pgt_lock, flags);
 
 	ares_tlb_flush_walk((unsigned long)iova, aligned_sz, PAGE_SIZE, NULL);

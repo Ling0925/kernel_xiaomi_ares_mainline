@@ -783,11 +783,45 @@ static struct ares_ion_buffer *ares_ion_alloc_buf(size_t len, unsigned int flags
 		return ERR_PTR(-ENOMEM);
 	}
 
-	for (i = 0; i < npages; i++) {
-		buf->pages[i] = alloc_page(GFP_KERNEL | __GFP_ZERO);
-		if (!buf->pages[i]) {
-			ret = -ENOMEM;
-			goto err_pages;
+	/*
+	 * Match stock 4.14 ion_system_heap orders[] = { 8 (1MB), 4 (64KB), 0 (4KB) }:
+	 * high-order allocations use ~__GFP_RECLAIM | __GFP_NORETRY | __GFP_NOWARN so
+	 * they never stall in compaction, then split_page() into buf->pages[] so
+	 * vm_insert_page() and __free_page() stay identical while sg_table coalesces
+	 * into 1MB/64KB chunks for arm-v7s L1 sections / L2 large pages.
+	 */
+	{
+		static const unsigned int orders[] = { 8, 4, 0 };
+		const gfp_t high_gfp = (GFP_KERNEL | __GFP_ZERO | __GFP_NOWARN |
+					__GFP_NORETRY) & ~__GFP_RECLAIM;
+		unsigned int max_order = orders[0];
+
+		i = 0;
+		while (i < npages) {
+			struct page *page = NULL;
+			unsigned int ord = 0, n, k;
+
+			for (k = 0; k < ARRAY_SIZE(orders); k++) {
+				ord = orders[k];
+				if (ord > max_order || (npages - i) < (1U << ord))
+					continue;
+				page = alloc_pages(ord ? high_gfp : (GFP_KERNEL | __GFP_ZERO),
+						   ord);
+				if (page)
+					break;
+				if (ord)
+					max_order = ord > 0 ? ord - 1 : 0;
+			}
+			if (!page) {
+				ret = -ENOMEM;
+				goto err_pages;
+			}
+			n = 1U << ord;
+			if (ord)
+				split_page(page, ord);
+			for (k = 0; k < n; k++)
+				buf->pages[i + k] = page + k;
+			i += n;
 		}
 	}
 

@@ -16,6 +16,7 @@
 #include <linux/regmap.h>
 #include <linux/spinlock.h>
 #include <linux/soc/mediatek/infracfg.h>
+#include <linux/workqueue.h>
 
 #include "ares_isp_mm.h"
 
@@ -75,24 +76,31 @@
 #define SUBSYS_CG_SET			0x4
 #define SUBSYS_CG_CLR			0x8
 
-/* SMI LARB register offsets */
+/* SMI LARB register offsets (verified against 4.14 smi_reg.h / smi_conf.h) */
 #define SMI_LARB_SW_FLAG		0x040
 #define SMI_LARB_CMD_THRT_CON		0x024
 #define SMI_LARB_DBG_CON		0x0f0
 #define SMI_LARB_FORCE_ULTRA		0x078
+#define INT_SMI_LARB_CMD_THRT_CON	(0x500 + SMI_LARB_CMD_THRT_CON)
+#define INT_SMI_LARB_DBG_CON		(0x500 + SMI_LARB_DBG_CON)
 #define SMI_LARB_OSTDL_PORT(p)		(0x200 + ((p) << 2))
 #define SMI_LARB_NONSEC_CON(p)		(0x380 + ((p) << 2))
 #define SMI_F_MMU_EN			BIT(0)
 /* Boundary 2 ([8GB..12GB)) -> BANK_SEL(2) = 0xaa00 */
 #define SMI_BANK_SEL_DOM2		((2U << 8) | (2U << 10) | (2U << 12) | (2U << 14))
 
-/* SMI Common / Subcommon init registers */
+/* SMI Common / Subcommon init registers (4.14 smi_conf.h) */
 #define SMI_L1LEN			0x100
+#define SMI_BUS_SEL			0x220
 #define SMI_M4U_TH			0x234
 #define SMI_FIFO_TH1			0x238
 #define SMI_FIFO_TH2			0x23c
+#define SMI_PREULTRA_MASK1		0x244
 #define SMI_DCM				0x300
 #define SMI_DUMMY			0x444
+
+/* Warm autosuspend delay for fast lens switching without idle power leak */
+#define ARES_PD_AUTOSUSPEND_MS		500
 
 struct ares_bp_step {
 	u32 mask;
@@ -363,6 +371,8 @@ struct ares_mm_power_state {
 	void __iomem *ipe_subcom;
 	void __iomem *larb_base[21];
 	int refcnt[ARRAY_SIZE(ares_pds)];
+	bool hw_on[ARRAY_SIZE(ares_pds)];
+	struct delayed_work off_work[ARRAY_SIZE(ares_pds)];
 	u32 cam_clk_khz;
 	bool initialized;
 };
@@ -502,8 +512,14 @@ post_on:
 				       g_pwr.mdpsys + MDPSYS_CG2_CLR);
 		}
 		if (g_pwr.mdp_smi_common) {
+			/* Exact 4.14 mt6885 smi_comm_conf_pair */
 			writel_relaxed(0xb, g_pwr.mdp_smi_common + SMI_L1LEN);
+			writel_relaxed(0x4514, g_pwr.mdp_smi_common + SMI_BUS_SEL);
+			writel_relaxed(0x0e100e10, g_pwr.mdp_smi_common + SMI_M4U_TH);
+			writel_relaxed(0x0506090a, g_pwr.mdp_smi_common + SMI_FIFO_TH1);
+			writel_relaxed(0x0506090a, g_pwr.mdp_smi_common + SMI_FIFO_TH2);
 			writel_relaxed(0x4f1, g_pwr.mdp_smi_common + SMI_DCM);
+			writel_relaxed(0x1, g_pwr.mdp_smi_common + SMI_DUMMY);
 		}
 		ares_mm_iommu_hw_restore(0);
 		ares_mm_iommu_hw_restore(1);
@@ -682,6 +698,13 @@ static int ares_mm_power_get_locked(u32 domain_id)
 		return 0;
 	}
 
+	/* Warm hit: domain still powered during autosuspend window */
+	if (g_pwr.hw_on[idx]) {
+		cancel_delayed_work(&g_pwr.off_work[idx]);
+		g_pwr.refcnt[idx] = 1;
+		return 0;
+	}
+
 	if (pd->parent_id >= 0) {
 		ret = ares_mm_power_get_locked((u32)pd->parent_id);
 		if (ret)
@@ -692,12 +715,15 @@ static int ares_mm_power_get_locked(u32 domain_id)
 	if (ret) {
 		if (pd->parent_id >= 0) {
 			int pidx = find_pd_idx((u32)pd->parent_id);
-			if (pidx >= 0 && --g_pwr.refcnt[pidx] == 0)
+			if (pidx >= 0 && --g_pwr.refcnt[pidx] == 0) {
 				ares_pd_hw_off(&ares_pds[pidx]);
+				g_pwr.hw_on[pidx] = false;
+			}
 		}
 		return ret;
 	}
 
+	g_pwr.hw_on[idx] = true;
 	g_pwr.refcnt[idx] = 1;
 	return 0;
 }
@@ -705,18 +731,41 @@ static int ares_mm_power_get_locked(u32 domain_id)
 static void ares_mm_power_put_locked(u32 domain_id)
 {
 	int idx = find_pd_idx(domain_id);
-	const struct ares_pd_desc *pd;
 
 	if (idx < 0 || g_pwr.refcnt[idx] <= 0)
 		return;
 
-	pd = &ares_pds[idx];
 	g_pwr.refcnt[idx]--;
 	if (g_pwr.refcnt[idx] == 0) {
-		int ret = ares_pd_hw_off(pd);
-		if (!ret && pd->parent_id >= 0)
-			ares_mm_power_put_locked((u32)pd->parent_id);
+		if (ares_pds[idx].domain_id == MT6893_POWER_DOMAIN_MDP)
+			return;
+		mod_delayed_work(system_wq, &g_pwr.off_work[idx],
+				 msecs_to_jiffies(ARES_PD_AUTOSUSPEND_MS));
 	}
+}
+
+static void ares_pd_autosuspend_work(struct work_struct *work)
+{
+	struct delayed_work *dwork = to_delayed_work(work);
+	int idx = (int)(dwork - g_pwr.off_work);
+	const struct ares_pd_desc *pd;
+
+	if (idx < 0 || idx >= (int)ARRAY_SIZE(ares_pds))
+		return;
+
+	mutex_lock(&g_pwr.lock);
+	if (g_pwr.refcnt[idx] == 0 && g_pwr.hw_on[idx]) {
+		int ret;
+
+		pd = &ares_pds[idx];
+		ret = ares_pd_hw_off(pd);
+		if (!ret) {
+			g_pwr.hw_on[idx] = false;
+			if (pd->parent_id >= 0)
+				ares_mm_power_put_locked((u32)pd->parent_id);
+		}
+	}
+	mutex_unlock(&g_pwr.lock);
 }
 
 int ares_mm_power_get(u32 domain_id)
@@ -941,13 +990,17 @@ void ares_mm_smi_config_larb(u32 larb_id, bool enable_mmu)
 	writel_relaxed(0x1, base + SMI_LARB_SW_FLAG);
 
 	if (larb_id == 2 || larb_id == 3 || larb_id == 13 || larb_id == 14 ||
-	    larb_id == 16 || larb_id == 17 || larb_id == 18)
+	    larb_id == 16 || larb_id == 17 || larb_id == 18) {
 		writel_relaxed(0x370256, base + SMI_LARB_CMD_THRT_CON);
-	else
+		writel_relaxed(0x370256, base + INT_SMI_LARB_CMD_THRT_CON);
+	} else {
 		writel_relaxed(0x300256, base + SMI_LARB_CMD_THRT_CON);
+	}
 
-	if (larb_id == 13 || larb_id == 14)
+	if (larb_id == 13 || larb_id == 14) {
 		writel_relaxed(0x1, base + SMI_LARB_DBG_CON);
+		writel_relaxed(0x1, base + INT_SMI_LARB_DBG_CON);
+	}
 	if (larb_id == 16 || larb_id == 17 || larb_id == 18)
 		writel_relaxed(0x8000, base + SMI_LARB_FORCE_ULTRA);
 
@@ -967,8 +1020,13 @@ void ares_mm_smi_config_cam_larbs(bool enable_mmu)
 	int i;
 
 	for (i = 0; i < 3; i++) {
-		if (g_pwr.cam_subcom[i])
+		if (g_pwr.cam_subcom[i]) {
+			/* Exact 4.14 mt6885 smi_sub_comm_conf_pair */
+			writel_relaxed(0xa, g_pwr.cam_subcom[i] + SMI_L1LEN);
+			writel_relaxed(0x2105, g_pwr.cam_subcom[i] + SMI_PREULTRA_MASK1);
 			writel_relaxed(0x4f1, g_pwr.cam_subcom[i] + SMI_DCM);
+			writel_relaxed(0x1, g_pwr.cam_subcom[i] + SMI_DUMMY);
+		}
 	}
 	ares_mm_smi_config_larb(13, enable_mmu);
 	ares_mm_smi_config_larb(14, enable_mmu);
@@ -987,8 +1045,13 @@ EXPORT_SYMBOL_GPL(ares_mm_smi_config_img_larbs);
 
 void ares_mm_smi_config_ipe_larbs(bool enable_mmu)
 {
-	if (g_pwr.ipe_subcom)
+	if (g_pwr.ipe_subcom) {
+		/* Exact 4.14 mt6885 smi_ipe_sub_comm_conf_pair */
+		writel_relaxed(0x2, g_pwr.ipe_subcom + SMI_L1LEN);
+		writel_relaxed(0x2105, g_pwr.ipe_subcom + SMI_PREULTRA_MASK1);
 		writel_relaxed(0x4f1, g_pwr.ipe_subcom + SMI_DCM);
+		writel_relaxed(0x1, g_pwr.ipe_subcom + SMI_DUMMY);
+	}
 	ares_mm_smi_config_larb(19, enable_mmu);
 	ares_mm_smi_config_larb(20, enable_mmu);
 }
@@ -1008,6 +1071,8 @@ int ares_mm_power_init(void)
 	mutex_init(&g_pwr.lock);
 	spin_lock_init(&g_pwr.clk_lock);
 	g_pwr.cam_clk_khz = 546000;
+	for (i = 0; i < ARRAY_SIZE(ares_pds); i++)
+		INIT_DELAYED_WORK(&g_pwr.off_work[i], ares_pd_autosuspend_work);
 
 	g_pwr.topck = ioremap(MT6893_TOPCKGEN_BASE, 0x1000);
 	g_pwr.infra = ioremap(MT6893_INFRACFG_AO_BASE, 0x1000);
@@ -1053,6 +1118,8 @@ void ares_mm_power_exit(void)
 	int i;
 
 	g_pwr.initialized = false;
+	for (i = 0; i < ARRAY_SIZE(ares_pds); i++)
+		cancel_delayed_work_sync(&g_pwr.off_work[i]);
 	for (i = 0; i < ARRAY_SIZE(g_pwr.larb_base); i++) {
 		if (g_pwr.larb_base[i]) {
 			iounmap(g_pwr.larb_base[i]);

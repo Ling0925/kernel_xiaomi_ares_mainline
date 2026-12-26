@@ -19,6 +19,7 @@
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <linux/timer.h>
 
 #include "ares_isp_mm.h"
 #include "ares_mdp_cmdq.h"
@@ -103,12 +104,13 @@ static const struct ares_gce_subsys gce_subsys_table[] = {
 };
 
 struct ares_gce_thr {
-	struct mutex lock;
-	struct completion done;
+	spinlock_t state_lock;
+	struct timer_list timeout_timer;
 	void __iomem *base;
 	struct ares_gce_pkt *pkt;
+	ares_gce_cb_t cb;
+	void *cb_arg;
 	int id;
-	int status;
 	bool busy;
 };
 
@@ -437,6 +439,61 @@ static int gce_thread_reset(struct ares_gce_thr *thr)
 					 val, !(val & 1), 1, 100);
 }
 
+static void gce_release_thread(struct ares_gce_thr *thr)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&g_gce.thr_alloc_lock, flags);
+	thr->busy = false;
+	spin_unlock_irqrestore(&g_gce.thr_alloc_lock, flags);
+	wake_up(&g_gce.thr_wq);
+}
+
+static void gce_thr_timeout_fn(struct timer_list *t)
+{
+	struct ares_gce_thr *thr = timer_container_of(thr, t, timeout_timer);
+	ares_gce_cb_t cb = NULL;
+	void *cb_arg = NULL;
+	unsigned long flags;
+
+	spin_lock_irqsave(&thr->state_lock, flags);
+	if (!thr->pkt) {
+		spin_unlock_irqrestore(&thr->state_lock, flags);
+		return;
+	}
+	{
+		u32 pc = readl_relaxed(thr->base + GCE_THR_CURR_ADDR);
+		u32 end = readl_relaxed(thr->base + GCE_THR_END_ADDR);
+		u32 wt = readl_relaxed(thr->base + GCE_THR_WAIT_TOKEN);
+		u64 inst = 0, prev_inst = 0;
+
+		if (thr->pkt->va) {
+			u64 pc_pa = (u64)pc << MT6893_GCE_PA_SHIFT;
+			if (pc_pa >= thr->pkt->pa &&
+			    pc_pa + GCE_INST_SIZE <= thr->pkt->pa + thr->pkt->buf_size) {
+				inst = *(u64 *)((u8 *)thr->pkt->va + (pc_pa - thr->pkt->pa));
+				if (pc_pa >= thr->pkt->pa + GCE_INST_SIZE)
+					prev_inst = *(u64 *)((u8 *)thr->pkt->va +
+						(pc_pa - thr->pkt->pa - GCE_INST_SIZE));
+			}
+		}
+		pr_err("ares_mdp_cmdq: GCE thr%d timeout (curr=0x%x end=0x%x wait=0x%x inst=0x%016llx prev=0x%016llx)\n",
+		       thr->id, pc, end, wt, inst, prev_inst);
+	}
+	writel(0, thr->base + GCE_THR_ENABLE_TASK);
+	gce_thread_reset(thr);
+	thr->pkt = NULL;
+	cb = thr->cb;
+	cb_arg = thr->cb_arg;
+	thr->cb = NULL;
+	thr->cb_arg = NULL;
+	spin_unlock_irqrestore(&thr->state_lock, flags);
+
+	gce_release_thread(thr);
+	if (cb)
+		cb(cb_arg, -ETIMEDOUT);
+}
+
 static irqreturn_t ares_gce_isr(int irq, void *dev_id)
 {
 	u32 irq_sta = readl_relaxed(g_gce.base + GCE_CURR_IRQ_STATUS);
@@ -446,17 +503,25 @@ static irqreturn_t ares_gce_isr(int irq, void *dev_id)
 	/* GCE_CURR_IRQ_STATUS is active-low bitmask: 0 means thread has pending IRQ */
 	for (i = 0; i < ARES_GCE_NUM_THR; i++) {
 		struct ares_gce_thr *thr = &g_gce.thr[i];
+		ares_gce_cb_t cb = NULL;
+		void *cb_arg = NULL;
+		unsigned long flags;
 		u32 thr_sta;
+		int status;
 
 		if (irq_sta & BIT(thr->id))
 			continue;
 
+		spin_lock_irqsave(&thr->state_lock, flags);
 		thr_sta = readl_relaxed(thr->base + GCE_THR_IRQ_STATUS);
-		if (!thr_sta)
+		if (!thr_sta) {
+			spin_unlock_irqrestore(&thr->state_lock, flags);
 			continue;
+		}
 
 		writel(~thr_sta, thr->base + GCE_THR_IRQ_STATUS);
 		writel(0, thr->base + GCE_THR_ENABLE_TASK);
+		timer_delete(&thr->timeout_timer);
 
 		if (thr_sta & GCE_THR_IRQ_ERROR) {
 			u32 pc = readl_relaxed(thr->base + GCE_THR_CURR_ADDR);
@@ -473,79 +538,56 @@ static irqreturn_t ares_gce_isr(int irq, void *dev_id)
 			pr_warn_ratelimited("ares_mdp_cmdq: GCE thr%d error irq=0x%x pc=0x%x end=0x%x wait=0x%x inst=0x%016llx\n",
 					    thr->id, thr_sta, pc, end, wt, inst);
 			gce_thread_reset(thr);
-			thr->status = -EIO;
+			status = -EIO;
 		} else {
-			thr->status = 0;
+			status = 0;
 		}
-		thr->pkt = NULL;
-		complete(&thr->done);
+
+		if (thr->pkt) {
+			thr->pkt = NULL;
+			cb = thr->cb;
+			cb_arg = thr->cb_arg;
+			thr->cb = NULL;
+			thr->cb_arg = NULL;
+		}
+		spin_unlock_irqrestore(&thr->state_lock, flags);
+
+		if (cb) {
+			gce_release_thread(thr);
+			cb(cb_arg, status);
+		}
 		handled = true;
 	}
 
 	return handled ? IRQ_HANDLED : IRQ_NONE;
 }
 
-static struct ares_gce_thr *gce_acquire_thread(void)
+int ares_gce_submit_async(struct ares_gce_pkt *pkt, u32 prio, int timeout_ms,
+			  ares_gce_cb_t cb, void *cb_arg)
 {
 	struct ares_gce_thr *thr = NULL;
 	unsigned long flags;
 	int i;
 
-	while (!thr) {
-		spin_lock_irqsave(&g_gce.thr_alloc_lock, flags);
-		for (i = 0; i < ARES_GCE_NUM_THR; i++) {
-			if (!g_gce.thr[i].busy) {
-				g_gce.thr[i].busy = true;
-				thr = &g_gce.thr[i];
-				break;
-			}
-		}
-		spin_unlock_irqrestore(&g_gce.thr_alloc_lock, flags);
-		if (thr)
-			break;
-		wait_event(g_gce.thr_wq, ({
-			bool avail = false;
-			unsigned long f2;
-
-			spin_lock_irqsave(&g_gce.thr_alloc_lock, f2);
-			for (i = 0; i < ARES_GCE_NUM_THR; i++) {
-				if (!g_gce.thr[i].busy) {
-					avail = true;
-					break;
-				}
-			}
-			spin_unlock_irqrestore(&g_gce.thr_alloc_lock, f2);
-			avail;
-		}));
-	}
-	return thr;
-}
-
-static void gce_release_thread(struct ares_gce_thr *thr)
-{
-	unsigned long flags;
-
-	spin_lock_irqsave(&g_gce.thr_alloc_lock, flags);
-	thr->busy = false;
-	spin_unlock_irqrestore(&g_gce.thr_alloc_lock, flags);
-	wake_up(&g_gce.thr_wq);
-}
-
-int ares_gce_exec_sync(struct ares_gce_pkt *pkt, u32 prio, int timeout_ms)
-{
-	struct ares_gce_thr *thr;
-	unsigned long jiffies_left;
-	int ret;
-
-	if (!g_gce.initialized || !pkt || !pkt->cmd_size)
+	if (!g_gce.initialized || !pkt || !pkt->cmd_size || !cb)
 		return -EINVAL;
 
-	thr = gce_acquire_thread();
+	spin_lock_irqsave(&g_gce.thr_alloc_lock, flags);
+	for (i = 0; i < ARES_GCE_NUM_THR; i++) {
+		if (!g_gce.thr[i].busy) {
+			g_gce.thr[i].busy = true;
+			thr = &g_gce.thr[i];
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&g_gce.thr_alloc_lock, flags);
+	if (!thr)
+		return -EBUSY;
 
-	mutex_lock(&thr->lock);
-	reinit_completion(&thr->done);
+	spin_lock_irqsave(&thr->state_lock, flags);
 	thr->pkt = pkt;
-	thr->status = 0;
+	thr->cb = cb;
+	thr->cb_arg = cb_arg;
 
 	/* Ensure GCE1 clock enabled (global GCE_CTL_INT0/GCTL initialized once) */
 	ares_mm_gce_clk_enable(true);
@@ -559,40 +601,64 @@ int ares_gce_exec_sync(struct ares_gce_pkt *pkt, u32 prio, int timeout_ms)
 		       thr->base + GCE_THR_CURR_ADDR);
 	writel_relaxed((u32)((pkt->pa + pkt->cmd_size) >> MT6893_GCE_PA_SHIFT),
 		       thr->base + GCE_THR_END_ADDR);
+	mod_timer(&thr->timeout_timer,
+		  jiffies + msecs_to_jiffies(timeout_ms > 0 ? timeout_ms : 2000));
 	wmb();
 	writel(1, thr->base + GCE_THR_ENABLE_TASK);
+	spin_unlock_irqrestore(&thr->state_lock, flags);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(ares_gce_submit_async);
 
-	jiffies_left = wait_for_completion_timeout(&thr->done,
-			msecs_to_jiffies(timeout_ms > 0 ? timeout_ms : 2000));
-	if (!jiffies_left) {
-		u32 pc = readl_relaxed(thr->base + GCE_THR_CURR_ADDR);
-		u32 end = readl_relaxed(thr->base + GCE_THR_END_ADDR);
-		u32 wt = readl_relaxed(thr->base + GCE_THR_WAIT_TOKEN);
-		u64 inst = 0, prev_inst = 0;
+struct gce_sync_ctx {
+	struct completion done;
+	int status;
+};
 
-		if (pkt->va) {
-			u64 pc_pa = (u64)pc << MT6893_GCE_PA_SHIFT;
-			if (pc_pa >= pkt->pa &&
-			    pc_pa + GCE_INST_SIZE <= pkt->pa + pkt->buf_size) {
-				inst = *(u64 *)((u8 *)pkt->va + (pc_pa - pkt->pa));
-				if (pc_pa >= pkt->pa + GCE_INST_SIZE)
-					prev_inst = *(u64 *)((u8 *)pkt->va +
-						(pc_pa - pkt->pa - GCE_INST_SIZE));
+static void gce_sync_cb(void *arg, int status)
+{
+	struct gce_sync_ctx *ctx = arg;
+
+	ctx->status = status;
+	complete(&ctx->done);
+}
+
+int ares_gce_exec_sync(struct ares_gce_pkt *pkt, u32 prio, int timeout_ms)
+{
+	struct gce_sync_ctx ctx;
+	int ret;
+
+	if (!g_gce.initialized || !pkt || !pkt->cmd_size)
+		return -EINVAL;
+
+	init_completion(&ctx.done);
+	ctx.status = 0;
+
+	for (;;) {
+		ret = ares_gce_submit_async(pkt, prio, timeout_ms, gce_sync_cb, &ctx);
+		if (ret != -EBUSY)
+			break;
+		wait_event(g_gce.thr_wq, ({
+			bool avail = false;
+			unsigned long flags;
+			int i;
+
+			spin_lock_irqsave(&g_gce.thr_alloc_lock, flags);
+			for (i = 0; i < ARES_GCE_NUM_THR; i++) {
+				if (!g_gce.thr[i].busy) {
+					avail = true;
+					break;
+				}
 			}
-		}
-		pr_err("ares_mdp_cmdq: GCE thr%d timeout (curr=0x%x end=0x%x wait=0x%x inst=0x%016llx prev=0x%016llx)\n",
-		       thr->id, pc, end, wt, inst, prev_inst);
-		writel(0, thr->base + GCE_THR_ENABLE_TASK);
-		gce_thread_reset(thr);
-		thr->pkt = NULL;
-		ret = -ETIMEDOUT;
-	} else {
-		ret = thr->status;
+			spin_unlock_irqrestore(&g_gce.thr_alloc_lock, flags);
+			avail;
+		}));
 	}
+	if (ret)
+		return ret;
 
-	mutex_unlock(&thr->lock);
-	gce_release_thread(thr);
-	return ret;
+	wait_for_completion(&ctx.done);
+	return ctx.status;
 }
 EXPORT_SYMBOL_GPL(ares_gce_exec_sync);
 
@@ -652,8 +718,8 @@ int ares_gce_init(void)
 
 		thr->id = ARES_GCE_FIRST_THR + i;
 		thr->base = g_gce.base + GCE_THR_BASE + thr->id * GCE_THR_SIZE;
-		mutex_init(&thr->lock);
-		init_completion(&thr->done);
+		spin_lock_init(&thr->state_lock);
+		timer_setup(&thr->timeout_timer, gce_thr_timeout_fn, 0);
 	}
 
 	/* Enable GCE2 clock, clear HW events 0..511, and set default SW tokens */
@@ -699,9 +765,13 @@ err_pdev:
 
 void ares_gce_exit(void)
 {
+	int i;
+
 	if (!g_gce.initialized)
 		return;
 	g_gce.initialized = false;
+	for (i = 0; i < ARES_GCE_NUM_THR; i++)
+		timer_delete_sync(&g_gce.thr[i].timeout_timer);
 	if (g_gce.irq > 0)
 		free_irq(g_gce.irq, &g_gce);
 	if (g_gce.dts_gce)

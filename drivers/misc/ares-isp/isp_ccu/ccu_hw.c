@@ -484,8 +484,8 @@ int ccu_force_powerdown(void)
 		if (ret < 0)
 			return ret;
 
-		mdelay(60);
-		LOG_WARN("CCU force shutdown success\n");
+		usleep_range(1000, 2000);
+		LOG_DBG("CCU force shutdown success\n");
 	}
 
 	return 0;
@@ -1170,14 +1170,14 @@ void *ccu_da_to_va(u64 da, uint32_t len)
 	if (da < CCU_CACHE_BASE) {
 		offset = da;
 		if ((offset >= 0) && ((offset + len) < CCU_PMEM_SIZE)) {
-			LOG_INF_MUST("da(0x%lx) to va(0x%lx)",
+			LOG_DBG("da(0x%lx) to va(0x%lx)",
 				da, pmem_base + offset);
 			return (uint32_t *)(pmem_base + offset);
 		}
 	} else if (da >= CCU_CORE_DMEM_BASE) {
 		offset = da - CCU_CORE_DMEM_BASE;
 		if ((offset >= 0) && ((offset + len) < CCU_DMEM_SIZE)) {
-			LOG_INF_MUST("da(0x%lx) to va(0x%lx)",
+			LOG_DBG("da(0x%lx) to va(0x%lx)",
 				da, dmem_base + offset);
 			return (uint32_t *)(dmem_base + offset);
 		}
@@ -1186,7 +1186,7 @@ void *ccu_da_to_va(u64 da, uint32_t len)
 		if ((offset >= 0) &&
 		((offset + len) < CCU_CTRL_BUF_TOTAL_SIZE) &&
 		((offset + len) < bin_mem->size)) {
-			LOG_INF_MUST("da(0x%lx) to va(0x%lx)",
+			LOG_DBG("da(0x%lx) to va(0x%lx)",
 				da, bin_mem->va + offset);
 			return (uint32_t *)(bin_mem->va + offset);
 		}
@@ -1221,14 +1221,14 @@ int ccu_sw_hw_reset(void)
 		__func__, ccu_status);
 
 	//do SW reset
-	LOG_INF_MUST("[%s] CCU SW reset: before(0x%08x)\n",
+	LOG_DBG("[%s] CCU SW reset: before(0x%08x)\n",
 		__func__, ccu_status);
 	ccu_reset = ccu_read_reg(ccu_base, RESET);
 	ccu_write_reg(ccu_base, RESET, ccu_reset | 0x700);
-	LOG_INF_MUST("[%s] CCU SW reset: after(0x%08x)\n",
+	LOG_DBG("[%s] CCU SW reset: after(0x%08x)\n",
 		__func__, ccu_status);
 
-	LOG_INF_MUST("[%s] polling CCU SW reset(0x%08x)\n",
+	LOG_DBG("[%s] polling CCU SW reset(0x%08x)\n",
 		__func__, ccu_status);
 	duration = 0;
 	ccu_reset = ccu_read_reg(ccu_base, RESET);
@@ -1242,30 +1242,30 @@ int ccu_sw_hw_reset(void)
 		udelay(10);
 		ccu_reset = ccu_read_reg(ccu_base, RESET);
 	}
-	LOG_INF_MUST("[%s] polling CCU SW reset done(0x%08x)\n",
+	LOG_DBG("[%s] polling CCU SW reset done(0x%08x)\n",
 		__func__, ccu_reset);
-	LOG_INF_MUST("[%s] release CCU SW reset: before(0x%08x)\n",
+	LOG_DBG("[%s] release CCU SW reset: before(0x%08x)\n",
 		__func__, ccu_reset);
 	ccu_write_reg(ccu_base, RESET, ccu_reset & (~0x700));
 	ccu_reset = ccu_read_reg(ccu_base, RESET);
 
-	LOG_INF_MUST("[%s] release CCU SW reset: after(0x%08x)\n",
+	LOG_DBG("[%s] release CCU SW reset: after(0x%08x)\n",
 		__func__, ccu_reset);
 
 	//do HW reset
-	LOG_INF_MUST("[%s] CCU HW reset: before(0x%08x)\n",
+	LOG_DBG("[%s] CCU HW reset: before(0x%08x)\n",
 		__func__, ccu_reset);
 	ccu_write_reg(ccu_base, RESET, ccu_reset | 0xFF0000);
 	ccu_reset = ccu_read_reg(ccu_base, RESET);
 
-	LOG_INF_MUST("[%s] CCU HW reset: after(0x%08x)\n",
+	LOG_DBG("[%s] CCU HW reset: after(0x%08x)\n",
 		__func__, ccu_reset);
-	LOG_INF_MUST("[%s] release CCU HW reset: before(0x%08x)\n",
+	LOG_DBG("[%s] release CCU HW reset: before(0x%08x)\n",
 		__func__, ccu_reset);
 	ccu_write_reg(ccu_base, RESET, ccu_reset & (~0xFF0000));
 	ccu_reset = ccu_read_reg(ccu_base, RESET);
 
-	LOG_INF_MUST("[%s] release CCU HW reset: after(0x%08x)\n",
+	LOG_DBG("[%s] release CCU HW reset: after(0x%08x)\n",
 		__func__, ccu_reset);
 
 	return true;
