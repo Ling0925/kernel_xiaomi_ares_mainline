@@ -29,8 +29,11 @@ struct ares_retained {
 	/* DSI0 IRQ, TE sync, MIPI_TX0 dynamic rate, and RDMA/OVL/DSC diagnostics */
 	int irq;
 	struct completion frame_done;
+	struct completion te_done;
 	spinlock_t inten_lock;
 	u32 inten_mask;
+	u32 te_waiters;
+	bool vblank_enabled;
 	struct drm_crtc *vblank_crtc;
 	u32 irq_status;
 	u64 irq_frames;
@@ -158,6 +161,7 @@ static struct ares_retained *ares_retained_init(struct device *dev,
 	r->irq = -1;
 	spin_lock_init(&r->inten_lock);
 	init_completion(&r->frame_done);
+	init_completion(&r->te_done);
 	dev_info(dev, "retained DSI0/DSC top OVL0 layer1 mutex0 fb=%pa\n", &fb);
 	return r;
 }
@@ -187,19 +191,35 @@ static u32 ares_dsi_txrx_desired(struct ares_retained *r, bool want_te)
 
 static int ares_retained_enable_vblank(struct ares_retained *r)
 {
+	unsigned long flags;
+
 	if (r->irq <= 0 || !r->te_detected || !READ_ONCE(r->te_sync) ||
 	    !READ_ONCE(r->panel_on) || READ_ONCE(r->fault))
 		return -EINVAL;
 
-	/* Clear any stale latched TE_RDY before unmasking IRQ. */
-	writel(~(u32)BIT(2), r->dsi + 0x0c);
-	ares_dsi_inten_update(r, BIT(2), 0);
+	spin_lock_irqsave(&r->inten_lock, flags);
+	WRITE_ONCE(r->vblank_enabled, true);
+	if (!(r->inten_mask & BIT(2))) {
+		/* Clear any stale latched TE_RDY before unmasking IRQ. */
+		writel(~(u32)BIT(2), r->dsi + 0x0c);
+		r->inten_mask |= BIT(2);
+		writel(r->inten_mask, r->dsi + 0x08);
+	}
+	spin_unlock_irqrestore(&r->inten_lock, flags);
 	return 0;
 }
 
 static void ares_retained_disable_vblank(struct ares_retained *r)
 {
-	ares_dsi_inten_update(r, 0, BIT(2));
+	unsigned long flags;
+
+	spin_lock_irqsave(&r->inten_lock, flags);
+	WRITE_ONCE(r->vblank_enabled, false);
+	if (!r->te_waiters && (r->inten_mask & BIT(2))) {
+		r->inten_mask &= ~BIT(2);
+		writel(r->inten_mask, r->dsi + 0x08);
+	}
+	spin_unlock_irqrestore(&r->inten_lock, flags);
 }
 
 static irqreturn_t ares_dsi_irq(int irq, void *data)
@@ -218,7 +238,8 @@ static irqreturn_t ares_dsi_irq(int irq, void *data)
 		struct drm_crtc *crtc = READ_ONCE(r->vblank_crtc);
 
 		r->te_irqs++;
-		if (crtc && (READ_ONCE(r->inten_mask) & BIT(2)))
+		complete(&r->te_done);
+		if (crtc && READ_ONCE(r->vblank_enabled))
 			drm_crtc_handle_vblank(crtc);
 	}
 	if (handled & (BIT(4) | BIT(12) | BIT(14))) {
@@ -226,6 +247,55 @@ static irqreturn_t ares_dsi_irq(int irq, void *data)
 		complete(&r->frame_done);
 	}
 	return IRQ_HANDLED;
+}
+
+/* Wait for the next hardware DSI TE_RDY rising edge while holding dsi_lock. */
+static int ares_retained_wait_te_locked(struct ares_retained *r, u32 timeout_ms)
+{
+	u32 txrx_want;
+
+	if (!r->te_detected || !r->panel_on)
+		return -EINVAL;
+
+	txrx_want = ares_dsi_txrx_desired(r, true);
+	if (unlikely(readl(r->dsi + 0x18) != txrx_want))
+		writel(txrx_want, r->dsi + 0x18);
+
+	if (r->irq > 0) {
+		unsigned long flags, left;
+
+		spin_lock_irqsave(&r->inten_lock, flags);
+		r->te_waiters++;
+		reinit_completion(&r->te_done);
+		if (!(r->inten_mask & BIT(2))) {
+			writel(~(u32)BIT(2), r->dsi + 0x0c);
+			r->inten_mask |= BIT(2);
+			writel(r->inten_mask, r->dsi + 0x08);
+		}
+		spin_unlock_irqrestore(&r->inten_lock, flags);
+
+		left = wait_for_completion_timeout(&r->te_done,
+						   msecs_to_jiffies(timeout_ms));
+
+		spin_lock_irqsave(&r->inten_lock, flags);
+		r->te_waiters--;
+		if (!r->vblank_enabled && !r->te_waiters &&
+		    (r->inten_mask & BIT(2))) {
+			r->inten_mask &= ~BIT(2);
+			writel(r->inten_mask, r->dsi + 0x08);
+		}
+		spin_unlock_irqrestore(&r->inten_lock, flags);
+		return left ? 0 : -ETIMEDOUT;
+	}
+
+	{
+		u32 status;
+
+		writel(~(u32)BIT(2), r->dsi + 0x0c);
+		return readl_poll_timeout(r->dsi + 0x0c, status,
+					  status & BIT(2), 50,
+					  timeout_ms * 1000U);
+	}
 }
 
 static u32 ares_mipi_tx_read_rate_mbps(struct ares_retained *r)
@@ -330,10 +400,9 @@ static int ares_retained_quiesce(struct ares_retained *r)
 
 static int ares_retained_frame(struct ares_retained *r)
 {
-	ktime_t t0 = ktime_get();
+	ktime_t t0;
 	u32 status = 0;
-	u32 txrx_want;
-	bool use_te = READ_ONCE(r->te_sync);
+	bool use_te = READ_ONCE(r->te_sync) && r->panel_on && r->te_detected;
 	int ret = 0;
 
 	if (!r->dsi_active) {
@@ -343,13 +412,30 @@ static int ares_retained_frame(struct ares_retained *r)
 	}
 
 	/*
-	 * Keep EXT_TE_EN (BIT 9) latched during steady-state command-mode
-	 * operation (matching stock mtk_dsi.c:2139) so TE_RDY hardware VSYNC
-	 * IRQs fire continuously; DCS writes clear & restore EXT_TE_EN locally.
+	 * Stock 4.14 (mtk_drm_crtc.c:3699-3724) waits for TE BEFORE enabling
+	 * MUTEX and triggering DSI_START so OVL->RDMA->DSC->DSI launch together
+	 * immediately after TE without pre-TE FIFO backpressure or GRAM tear.
+	 * Once TE_RDY wakes us, clear EXT_TE_EN for the immediate launch so
+	 * DSI_START cannot miss the rising edge and stall a full extra frame,
+	 * then restore EXT_TE_EN immediately after FRAME_DONE so VSync TE IRQs
+	 * remain continuous.
 	 */
-	txrx_want = ares_dsi_txrx_desired(r, use_te);
-	if (unlikely(readl(r->dsi + 0x18) != txrx_want))
-		writel(txrx_want, r->dsi + 0x18);
+	if (use_te) {
+		if (ares_retained_wait_te_locked(r, 45)) {
+			struct drm_crtc *crtc = READ_ONCE(r->vblank_crtc);
+
+			WRITE_ONCE(r->te_sync, false);
+			use_te = false;
+			pr_warn("ares-lk-drm: TE wait timed out; disabling te_sync\n");
+			if (crtc && READ_ONCE(r->vblank_enabled)) {
+				ares_retained_disable_vblank(r);
+				drm_crtc_handle_vblank(crtc);
+			}
+		}
+	}
+
+	writel(ares_dsi_txrx_desired(r, false), r->dsi + 0x18);
+	t0 = ktime_get();
 
 	if (READ_ONCE(r->dsc_force_commit))
 		writel(readl(r->dsc + 0x200) | BIT(1), r->dsc + 0x200);
@@ -374,21 +460,7 @@ static int ares_retained_frame(struct ares_retained *r)
 		writel(1, r->dsi + 0x00);
 
 		left = wait_for_completion_timeout(&r->frame_done,
-						   msecs_to_jiffies(use_te ? 45 : 100));
-		if (!left && use_te) {
-			struct drm_crtc *crtc = READ_ONCE(r->vblank_crtc);
-
-			/* Fail-safe: if TE never pulsed, release EXT_TE_EN immediately. */
-			writel(ares_dsi_txrx_desired(r, false), r->dsi + 0x18);
-			WRITE_ONCE(r->te_sync, false);
-			pr_warn("ares-lk-drm: TE wait timed out; disabling te_sync\n");
-			if (crtc && (READ_ONCE(r->inten_mask) & BIT(2))) {
-				ares_dsi_inten_update(r, 0, BIT(2));
-				drm_crtc_handle_vblank(crtc);
-			}
-			left = wait_for_completion_timeout(&r->frame_done,
-							   msecs_to_jiffies(60));
-		}
+						   msecs_to_jiffies(60));
 		ares_dsi_inten_update(r, 0, BIT(4) | BIT(12) | BIT(14));
 		status = r->irq_status;
 		if (left) {
@@ -411,16 +483,12 @@ static int ares_retained_frame(struct ares_retained *r)
 		writel(1, r->dsi + 0x00);
 		ret = readl_poll_timeout(r->dsi + 0x0c, status,
 					 (status & BIT(4)) && !(status & BIT(31)),
-					 50, use_te ? 45000 : 100000);
-		if (ret && use_te) {
-			writel(ares_dsi_txrx_desired(r, false), r->dsi + 0x18);
-			WRITE_ONCE(r->te_sync, false);
-			pr_warn("ares-lk-drm: TE poll timed out; disabling te_sync\n");
-			ret = readl_poll_timeout(r->dsi + 0x0c, status,
-						 (status & BIT(4)) && !(status & BIT(31)),
-						 50, 60000);
-		}
+					 50, 100000);
 	}
+
+	/* Restore EXT_TE_EN immediately after transfer so next TE_RDY fires. */
+	if (READ_ONCE(r->te_sync) && r->panel_on)
+		writel(ares_dsi_txrx_desired(r, true), r->dsi + 0x18);
 
 	/* Latch sticky RDMA0 underflow (BIT 4/3), OVL0 errors, and DSC INTSTA */
 	{
@@ -479,26 +547,42 @@ static int ares_retained_dcs_write_locked(struct ares_retained *r,
 	ares_dsi_inten_update(r, 0, BIT(4) | BIT(12) | BIT(14));
 	writel(~(u32)(BIT(1) | BIT(4) | BIT(12) | BIT(14)), r->dsi + 0x0c);
 
-	if (len == 1) {
-		writel(((u32)data[0] << 16) | 0x0500U, r->dsi + 0x200);
-		writel(1, r->dsi + 0x60);
-	} else if (len == 2) {
-		writel(((u32)data[1] << 24) | ((u32)data[0] << 16) | 0x1500U,
-		       r->dsi + 0x200);
-		writel(1, r->dsi + 0x60);
-	} else {
-		size_t i, words = DIV_ROUND_UP(len, 4);
+	/*
+	 * Match stock panel-k10-42-02-0a-dsc-cmd.c:965-968 (lcm_dcs_write):
+	 * commands < 0xB0 use MIPI DSI DCS write (0x05/0x15/0x39), whereas
+	 * vendor commands >= 0xB0 (0xF0, 0xC3, etc.) use Generic write
+	 * (0x13/0x23/0x29).
+	 */
+	{
+		bool is_generic = (data[0] >= 0xb0U);
 
-		writel(((u32)len << 16) | 0x3902U, r->dsi + 0x200);
-		for (i = 0; i < words; i++) {
-			u32 w = 0;
-			size_t b;
+		if (len == 1) {
+			u32 type = is_generic ? 0x13U : 0x05U;
 
-			for (b = 0; b < 4 && (i * 4 + b) < len; b++)
-				w |= (u32)data[i * 4 + b] << (b * 8);
-			writel(w, r->dsi + 0x204 + i * 4);
+			writel(((u32)data[0] << 16) | (type << 8), r->dsi + 0x200);
+			writel(1, r->dsi + 0x60);
+		} else if (len == 2) {
+			u32 type = is_generic ? 0x23U : 0x15U;
+
+			writel(((u32)data[1] << 24) | ((u32)data[0] << 16) |
+			       (type << 8), r->dsi + 0x200);
+			writel(1, r->dsi + 0x60);
+		} else {
+			u32 type = is_generic ? 0x29U : 0x39U;
+			size_t i, words = DIV_ROUND_UP(len, 4);
+
+			writel(((u32)len << 16) | (type << 8) | 0x02U,
+			       r->dsi + 0x200);
+			for (i = 0; i < words; i++) {
+				u32 w = 0;
+				size_t b;
+
+				for (b = 0; b < 4 && (i * 4 + b) < len; b++)
+					w |= (u32)data[i * 4 + b] << (b * 8);
+				writel(w, r->dsi + 0x204 + i * 4);
+			}
+			writel(1 + words, r->dsi + 0x60);
 		}
-		writel(1 + words, r->dsi + 0x60);
 	}
 
 	wmb();
@@ -579,6 +663,13 @@ static int ares_retained_apply_panel_fps_locked(struct ares_retained *r, u32 fps
 		return -EINVAL;
 
 	ret = ares_retained_dcs_write_locked(r, fps == 120 ? dcs_120_1 : dcs_60_1, 2);
+	/*
+	 * Match stock panel-k10-42-02-0a-dsc-cmd.c:1754 (mtk_drm_crtc_fps_switch_mode_wait):
+	 * wait 1 TE pulse between 0x2F frequency select and 0xF0/0xC3 receiver
+	 * calibration on both 60->120 and 120->60 switches.
+	 */
+	if (!ret && r->panel_on && r->te_detected && READ_ONCE(r->te_sync))
+		(void)ares_retained_wait_te_locked(r, 45);
 	if (!ret)
 		ret = ares_retained_dcs_write_locked(r, dcs_page1, sizeof(dcs_page1));
 	if (!ret)
@@ -590,6 +681,81 @@ static int ares_retained_apply_panel_fps_locked(struct ares_retained *r, u32 fps
 		ares_fts_set_fps(fps);
 	}
 	return ret;
+}
+
+/*
+ * Exact stock 4.14 mtk_rdma_cal_golden_setting() + mtk_rdma_set_ultra_l()
+ * (mtk_disp_rdma.c:482-732) for MT6885/MT6893 1080x2400 8bpc DL CMD mode.
+ * Recomputed dynamically on every 60 <-> 120 Hz mode switch per
+ * mtk_drm_crtc.c:2496-2506.
+ */
+static void ares_retained_apply_rdma_golden_locked(struct ares_retained *r, u32 fps)
+{
+	const u32 mmsys_clk = 208U;
+	const u32 fp = 1000U;
+	const u32 fifo_size = 2240U;
+	const u32 pre_ultra_low_us = 245U, pre_ultra_high_us = 255U;
+	const u32 ultra_low_us = 230U, ultra_high_us = 245U;
+	const u32 urgent_low_us = 113U, urgent_high_us = 117U;
+	const u32 fill_rate = 96U * mmsys_clk * 3U / 16U; /* 3744 */
+	u64 consume_rate;
+	u32 pre_low, pre_high, ultra_low, ultra_high, issue_th;
+	u32 sodi_low, sodi_high, dvfs_pre_low, dvfs_pre_high;
+	u32 dvfs_ultra_low, drs_leave, drs_enter, urg_low, urg_high;
+
+	if (fps != 60U && fps != 120U)
+		fps = 60U;
+
+	consume_rate = (u64)1080U * 2400U * fps * 3U;
+	do_div(consume_rate, 1000U);
+	consume_rate *= 125U;
+	do_div(consume_rate, 16000U);
+
+	pre_low = (u32)DIV_ROUND_UP_ULL(consume_rate * pre_ultra_low_us, fp);
+	pre_high = (u32)DIV_ROUND_UP_ULL(consume_rate * pre_ultra_high_us, fp);
+	ultra_low = (u32)DIV_ROUND_UP_ULL(consume_rate * ultra_low_us, fp);
+	ultra_high = pre_low;
+
+	issue_th = (fifo_size > pre_low && (fifo_size - pre_low) >= 256U) ?
+		   256U : (fifo_size > pre_low ? (fifo_size - pre_low) : 0U);
+
+	sodi_low = (u32)DIV_ROUND_UP_ULL(consume_rate * (ultra_low_us + 50U), fp);
+	if (fill_rate > consume_rate &&
+	    (u64)fifo_size * fp > (fill_rate - consume_rate) * 12ULL)
+		sodi_high = (u32)DIV_ROUND_UP_ULL(
+			(u64)fifo_size * fp - (fill_rate - consume_rate) * 12ULL, fp);
+	else
+		sodi_high = fifo_size - 1U;
+	if (sodi_high < pre_high)
+		sodi_high = pre_high;
+	if (sodi_high >= fifo_size)
+		sodi_high = fifo_size - 1U;
+
+	dvfs_pre_low = (u32)DIV_ROUND_UP_ULL(consume_rate * (pre_ultra_low_us + 40U), fp);
+	dvfs_pre_high = (u32)DIV_ROUND_UP_ULL(consume_rate * (pre_ultra_high_us + 40U), fp);
+	dvfs_ultra_low = (u32)DIV_ROUND_UP_ULL(consume_rate * (ultra_low_us + 40U), fp);
+	drs_leave = (u32)DIV_ROUND_UP_ULL(consume_rate * (pre_ultra_low_us + 20U), fp);
+	drs_enter = (u32)DIV_ROUND_UP_ULL(consume_rate * (ultra_high_us + 40U), fp);
+	urg_low = (u32)DIV_ROUND_UP_ULL(consume_rate * urgent_low_us, fp);
+	urg_high = (u32)DIV_ROUND_UP_ULL(consume_rate * urgent_high_us, fp);
+
+	/* CMD mode: VALID_TH_FORCE_PRE_ULTRA=BIT(30), VDE_FORCE_PRE_ULTRA=0 */
+	writel(pre_low | (pre_high << 16) | BIT(30), r->rdma + 0x30);
+	/* CMD mode: VALID_TH_BLOCK_ULTRA=BIT(30), VDE_BLOCK_ULTRA=0 */
+	writel(ultra_low | (ultra_high << 16) | BIT(30), r->rdma + 0x34);
+	writel(issue_th, r->rdma + 0x3c);
+	/* FIFO_UNDERFLOW_EN=0, FIFO_SIZE=2240, OUTPUT_VALID_FIFO_TH=pre_low */
+	writel(pre_low | (fifo_size << 16), r->rdma + 0x40);
+	writel(sodi_low | (sodi_high << 16), r->rdma + 0xa8);
+	writel(pre_low | ((pre_low + 1U) << 16), r->rdma + 0xac);
+	writel(0U, r->rdma + 0xb0);
+	writel(dvfs_pre_low | (dvfs_pre_high << 16), r->rdma + 0xd0);
+	writel(dvfs_ultra_low | (dvfs_pre_low << 16), r->rdma + 0xd4);
+	writel(drs_leave | (drs_leave << 16), r->rdma + 0xd8);
+	writel(drs_enter | (drs_enter << 16), r->rdma + 0xdc);
+	writel(urg_low | (urg_high << 16), r->rdma + 0xe8);
+	writel(readl(r->rdma + 0x1a8) | BIT(29), r->rdma + 0x1a8);
+	writel((2400U * 9U) / 10U, r->rdma + 0x1c);
 }
 
 static int ares_retained_set_disp_clk_locked(struct ares_retained *r, u32 sel)
@@ -649,6 +815,14 @@ out:
 
 static void ares_retained_apply_dsc_hardening(struct ares_retained *r)
 {
+	/* Stock smi_conf.h:174-208 LARB0/LARB1 per-port OSTDL table */
+	static const u32 larb_ostdl[15] = {
+		0x02, 0x06, 0x02, 0x02, 0x02,
+		0x28, 0x18, 0x18, 0x01, 0x01,
+		0x01, 0x08, 0x08, 0x01, 0x3f,
+	};
+	unsigned int i;
+
 	mutex_lock(&r->dsi_lock);
 	if (r->panel_on && !r->fault && !ares_retained_quiesce(r)) {
 		/* Match stock 4.14 mtk_disp_dsc.c: DSC_EMPTY_FLAG_SEL, CKSM_CAL_EN, FORCE_COMMIT */
@@ -658,13 +832,37 @@ static void ares_retained_apply_dsc_hardening(struct ares_retained *r)
 		writel(readl(r->dsc + 0x200) | BIT(1), r->dsc + 0x200);
 		/* Disable redundant LK OVL0_2L background layer to halve display DRAM/SMI traffic */
 		writel(0, r->ovl[1] + 0x2c);
+
+		/* Stock 4.14 mtk_disp_ovl.c:719-731 & 2552-2716 OVL0 DL golden settings */
+		writel(readl(r->ovl[0] + 0x00c) & ~(0x3U << 18), r->ovl[0] + 0x00c);
+		writel(readl(r->ovl[0] + 0x024) | BIT(0) | BIT(24) | BIT(26),
+		       r->ovl[0] + 0x024);
+		for (i = 0; i < 4; i++) {
+			writel(0x03ff03ffU, r->ovl[0] + 0x0c8 + i * 0x20);
+			writel(384U << 16, r->ovl[0] + 0x0d0 + i * 0x20);
+			writel(0x207f00ffU, r->ovl[0] + 0x1e0 + i * 4);
+			writel(0x00000000U, r->ovl[0] + 0x210 + i * 4);
+			writel(0x80000000U, r->ovl[0] + 0x220 + i * 4);
+		}
+		writel(readl(r->ovl[0] + 0x1f4) | BIT(28), r->ovl[0] + 0x1f4);
+		writel(0xf1ff7777U, r->ovl[0] + 0x1f8);
+		writel(0x00007777U, r->ovl[0] + 0x1fc);
+		writel(0x00008040U, r->ovl[0] + 0x20c);
+
+		/* Exact stock 4.14 RDMA0 golden settings for active panel_fps */
+		ares_retained_apply_rdma_golden_locked(r, r->panel_fps);
+
 		/*
-		 * Keep RDMA0 pre-ultra forced and ULTRA unblocked (BIT 30 = 0 on GMC_S1)
-		 * so display DMA stays ahead of GPU/CPU memory bursts.
+		 * Stock 4.14 mt6885_mtk_sodi_config() (mtk_drm_ddp_comp.c:1237-1305):
+		 * MMSYS+0xf4 (SODI_REQ_MASK) & MMSYS+0xf8 (EMI_REQ_CTL: RDMA0 HW
+		 * urgent enabled [bit 0 = 0] + DVFS_HALT_MASK_SEL_RDMA0 [bit 18 = 1]).
 		 */
-		writel(0xdfff0fffU, r->rdma + 0x30);
-		writel(0x1fff0fffU, r->rdma + 0x34);
-		/* Stock mt6885/smi_conf.h SMI_COMMON + LARB0 display QoS & FORCE_ULTRA */
+		writel((readl(r->mmsys + 0xf4) & ~0x0000ff00U) | 0x00005500U,
+		       r->mmsys + 0xf4);
+		writel((readl(r->mmsys + 0xf8) & ~0x00fdfeffU) | 0x000400feU,
+		       r->mmsys + 0xf8);
+
+		/* Stock mt6885/smi_conf.h SMI_COMMON + LARB0/LARB1 QoS & OSTDL (never touch 0x380 MMU_EN!) */
 		if (r->smi_common) {
 			writel(0x0000000bU, r->smi_common + 0x100);
 			writel(0x00004514U, r->smi_common + 0x220);
@@ -674,25 +872,82 @@ static void ares_retained_apply_dsc_hardening(struct ares_retained *r)
 			writel(0x000004f1U, r->smi_common + 0x300);
 			writel(0x00000001U, r->smi_common + 0x444);
 		}
-		writel(0x00000001U, r->larb[0] + 0x020);
-		writel(0x00370256U, r->larb[0] + 0x024);
-		writel(0x00000001U, r->larb[0] + 0x040);
-		writel(0x00000007U, r->larb[0] + 0x114);
-		writel(0x00000007U, r->larb[0] + 0x118);
-		writel(0x00000007U, r->larb[0] + 0x11c);
-		writel(0x00370256U, r->larb[0] + 0x524);
-		writel(0x00007fffU, r->larb[0] + 0x078);
-		writel(0x00007fffU, r->larb[0] + 0x07c);
-		pr_info("ares-lk-drm: applied stock 4.14 DSC/OVL1/RDMA/SMI hardening (dsc=%#x dbg=%#x ovl1=%#x)\n",
-			readl(r->dsc + 0x00), readl(r->dsc + 0x60), readl(r->ovl[1] + 0x2c));
+		for (i = 0; i < 2; i++) {
+			unsigned int p;
+
+			writel(0x00000001U, r->larb[i] + 0x020);
+			writel(0x00370256U, r->larb[i] + 0x024);
+			writel(0x00000001U, r->larb[i] + 0x040);
+			/* Stock 4.14 never sets FORCE_ULTRA/PREULTRA on LARB0/1 */
+			writel(0x00000000U, r->larb[i] + 0x078);
+			writel(0x00000000U, r->larb[i] + 0x07c);
+			writel(0x00000007U, r->larb[i] + 0x114);
+			writel(0x00000007U, r->larb[i] + 0x118);
+			writel(0x00000007U, r->larb[i] + 0x11c);
+			writel(0x00370256U, r->larb[i] + 0x524);
+			for (p = 0; p < ARRAY_SIZE(larb_ostdl); p++)
+				writel(larb_ostdl[p], r->larb[i] + 0x200 + p * 4);
+		}
+		pr_info("ares-lk-drm: applied stock 4.14 DSC/OVL0/RDMA0(%uHz)/MMSYS/SMI hardening (dsc=%#x rdma=%#x,%#x,%#x mmsys=%#x,%#x)\n",
+			r->panel_fps, readl(r->dsc + 0x00),
+			readl(r->rdma + 0x30), readl(r->rdma + 0x34),
+			readl(r->rdma + 0x40),
+			readl(r->mmsys + 0xf4), readl(r->mmsys + 0xf8));
 	}
 	mutex_unlock(&r->dsi_lock);
 }
 
+static void ares_mipi_tx_update_bits(struct ares_retained *r, u32 reg,
+				     u32 mask, u32 val)
+{
+	u32 tmp = readl(r->mipi_tx + reg);
+
+	writel((tmp & ~mask) | (val & mask), r->mipi_tx + reg);
+}
+
+static void ares_mipi_tx_sw_control_en(struct ares_retained *r, bool en)
+{
+	static const u32 regs[] = { 0x244, 0x444, 0x144, 0x544, 0x344 };
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(regs); i++)
+		ares_mipi_tx_update_bits(r, regs[i], BIT(0), en ? BIT(0) : 0U);
+}
+
+static void ares_mipi_tx_pre_oe_config(struct ares_retained *r, bool en)
+{
+	static const u32 regs[] = {
+		0x148, 0x168, 0x248, 0x268, 0x348,
+		0x368, 0x448, 0x468, 0x548, 0x568,
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(regs); i++)
+		ares_mipi_tx_update_bits(r, regs[i], BIT(0), en ? BIT(0) : 0U);
+}
+
+static void ares_dsi_reset_engine(struct ares_retained *r)
+{
+	writel(readl(r->dsi + 0x10) | BIT(0), r->dsi + 0x10);
+	writel(readl(r->dsi + 0x10) & ~BIT(0), r->dsi + 0x10);
+}
+
+static void ares_dsi_phy_reset(struct ares_retained *r)
+{
+	writel(readl(r->dsi + 0x10) | BIT(2), r->dsi + 0x10);
+	writel(readl(r->dsi + 0x10) & ~BIT(2), r->dsi + 0x10);
+}
+
+/*
+ * Stock 4.14 mtk_dsi_cmd_timing_change() (mtk_dsi.c:5721-5832 & 1700-1825,
+ * mtk_mipi_tx.c:860-945 & 1623-1650): full enter_idle (DSI_RESET -> ULPS ->
+ * PLL poweroff) -> leave_idle (pll_prepare w/ POSDIV+SW_CTRL_CON4 ->
+ * phy_timconfig -> rxtx/ps_control -> exit_ulps -> clk_hs_mode(1)).
+ */
 static int ares_retained_set_mipi_rate_locked(struct ares_retained *r, u32 rate_mbps)
 {
-	u32 txdiv, txdiv0, pcw, con1;
-	int ret;
+	u32 txdiv, txdiv0, pcw, wake_up_prd, status, ps_val;
+	int ret, ulps_in_ret, ulps_out_ret;
 
 	if (!r->mipi_tx || rate_mbps < 450 || rate_mbps > 950)
 		return -EINVAL;
@@ -708,40 +963,121 @@ static int ares_retained_set_mipi_rate_locked(struct ares_retained *r, u32 rate_
 	if (ret)
 		return ret;
 
-	/* Drop HS clock lane briefly while updating PLL & DPHY timing. */
-	writel(readl(r->dsi + 0x104) & ~BIT(0), r->dsi + 0x104);
-	udelay(20);
+	ares_dsi_inten_update(r, 0, BIT(2) | BIT(4) | BIT(12) | BIT(14));
 
-	/*
-	 * Disable LK's 488 Mbps SSC modulation (MIPITX_PLL_CON2 = 0) before
-	 * re-locking the D-PHY PLL at the new rate; matches stock 4.14
-	 * mtk_mipi_tx_pll_prepare_mt6885().
-	 */
-	writel(0, r->mipi_tx + 0x34);
+	if (!r->dsi_active) {
+		writel(readl(r->dsi + 0x10) | BIT(1), r->dsi + 0x10);
+		r->dsi_active = true;
+	}
+
+	/* 1. mtk_dsi_enter_idle(): reset engine, enter ULPS, power off MIPI_TX PLL */
+	ares_dsi_reset_engine(r);
+
+	writel(~(u32)BIT(15), r->dsi + 0x0c); /* clear SLEEPIN_ULPS_DONE */
+	writel(readl(r->dsi + 0x104) & ~BIT(0), r->dsi + 0x104); /* LC_HS_TX_EN=0 */
+	writel(readl(r->dsi + 0x108) | BIT(3), r->dsi + 0x108);  /* LDX_ULPM_AS_L0 */
+	writel(readl(r->dsi + 0x108) | BIT(1), r->dsi + 0x108);  /* LD0_ULPM_EN */
+	writel(readl(r->dsi + 0x104) | BIT(1), r->dsi + 0x104);  /* LC_ULPM_EN */
+	ulps_in_ret = readl_poll_timeout(r->dsi + 0x0c, status,
+					 status & BIT(15), 50, 50000);
+	writel(~(u32)BIT(15), r->dsi + 0x0c);
+
+	ares_mipi_tx_pre_oe_config(r, false);
+	ares_mipi_tx_sw_control_en(r, true);
+	writel(readl(r->dsi + 0x18) & ~(0xfU << 2), r->dsi + 0x18); /* LANE_NUM=0 */
+
+	/* mtk_dsi_poweroff() + mtk_mipi_tx_pll_unprepare_mt6885() */
+	writel(0, r->dsi + 0x00);
+	writel(0, r->dsi + 0x200);
+	ares_mipi_tx_update_bits(r, 0x30, BIT(4), 0); /* RG_DSI_PLL_EN=0 */
+	ares_mipi_tx_update_bits(r, 0x60, BIT(0), 0); /* SW_CTRL_CON4=0 */
+	ares_mipi_tx_update_bits(r, 0x28, BIT(1), BIT(1)); /* SDM_ISO_EN=1 */
+	ares_mipi_tx_update_bits(r, 0x28, BIT(0), 0); /* SDM_PWR_ON=0 */
+	writel(0x3fff0180U, r->mipi_tx + 0x0c);
+	writel(0x3fff0100U, r->mipi_tx + 0x0c);
+
+	/* 2. mtk_dsi_leave_idle(): cold-prepare MIPI_TX PLL at new rate/POSDIV */
+	ares_mipi_tx_update_bits(r, 0x328, BIT(0), BIT(0)); /* CK_CKMODE_EN=1 */
+	writel(0x00000000U, r->mipi_tx + 0x14); /* MIPITX_PRESERVED */
+	writel(0x00ff12e0U, r->mipi_tx + 0x3c); /* MIPITX_PLL_CON4 */
+	writel(0x00000000U, r->mipi_tx + 0x34); /* MIPITX_PLL_CON2 (SSC off) */
+	writel(0x3fff0180U, r->mipi_tx + 0x0c); /* BG_LPF_EN / BG_CORE_EN */
+	usleep_range(500, 600);
+	writel(0x3fff0080U, r->mipi_tx + 0x0c);
+
+	ares_mipi_tx_sw_control_en(r, true);
+
+	ares_mipi_tx_update_bits(r, 0x28, BIT(0), BIT(0)); /* SDM_PWR_ON=1 */
+	usleep_range(30, 100);
+	ares_mipi_tx_update_bits(r, 0x28, BIT(1), 0); /* SDM_ISO_EN=0 */
 
 	pcw = ares_dsi_get_pcw(rate_mbps, txdiv);
 	writel(pcw, r->mipi_tx + 0x2c);
+	ares_mipi_tx_update_bits(r, 0x30, 0x7U << 8, txdiv0 << 8);
+	ares_mipi_tx_update_bits(r, 0x30, BIT(4), BIT(4)); /* RG_DSI_PLL_EN=1 */
+	usleep_range(50, 100);
+	ares_mipi_tx_update_bits(r, 0x60, BIT(0), BIT(0)); /* SW_CTRL_CON4=1 */
 
-	con1 = readl(r->mipi_tx + 0x30);
-	con1 = (con1 & ~(0x7U << 8)) | (txdiv0 << 8);
-	con1 &= ~BIT(0);
-	writel(con1, r->mipi_tx + 0x30);
-	writel(con1 | BIT(0), r->mipi_tx + 0x30);
-	udelay(20);
-	writel(con1, r->mipi_tx + 0x30);
-	udelay(50);
-
+	/* mtk_dsi_enable() + timconfig + rxtx + ps_control_vact */
+	writel(readl(r->dsi + 0x10) | BIT(1), r->dsi + 0x10);
+	r->dsi_active = true;
 	ares_dsi_dphy_timconfig_locked(r, rate_mbps);
+	writel(ares_dsi_txrx_desired(r, false), r->dsi + 0x18);
+	writel(0x3cU, r->dsi + 0x90); /* DSI_WMEM_CONTI */
+	writel(2400U, r->dsi + 0x2c); /* DSI_VACT_NL */
+	ps_val = readl(r->dsi + 0x1c);
+	ps_val = (ps_val & ~0x77fffU) | (5U << 16) | 1080U;
+	writel(ps_val, r->dsi + 0x1c);
+	writel((2400U << 16) | 360U, r->dsi + 0x38); /* DSI_SIZE_CON */
 
-	writel(readl(r->dsi + 0x104) | BIT(0), r->dsi + 0x104);
+	/* mtk_dsi_exit_ulps() */
+	wake_up_prd = (rate_mbps * 1000U) / (1024U * 8U) + 1U;
+	ares_dsi_phy_reset(r);
+	ares_mipi_tx_pre_oe_config(r, true);
+
+	writel(~(u32)BIT(6), r->dsi + 0x0c); /* clear SLEEPOUT_DONE */
+	writel(readl(r->dsi + 0x108) | BIT(3), r->dsi + 0x108); /* LDX_ULPM_AS_L0 */
+	writel(readl(r->dsi + 0x14) | BIT(20), r->dsi + 0x14);  /* SLEEP_MODE */
+	writel((readl(r->dsi + 0xa0) & ~0xffffU) | (wake_up_prd & 0xffffU),
+	       r->dsi + 0xa0);
+	ares_mipi_tx_sw_control_en(r, false);
+
+	writel(readl(r->dsi + 0x00) & ~BIT(2), r->dsi + 0x00);
+	writel(readl(r->dsi + 0x00) | BIT(2), r->dsi + 0x00); /* SLEEPOUT_START */
+	ulps_out_ret = readl_poll_timeout(r->dsi + 0x0c, status,
+					  status & BIT(6), 50, 50000);
+	writel(~(u32)BIT(6), r->dsi + 0x0c);
+
+	writel(readl(r->dsi + 0x108) & ~(BIT(3) | BIT(1)), r->dsi + 0x108);
+	writel(readl(r->dsi + 0x104) & ~BIT(1), r->dsi + 0x104);
+	writel(readl(r->dsi + 0x14) & ~BIT(20), r->dsi + 0x14);
+	writel(readl(r->dsi + 0x00) & ~BIT(2), r->dsi + 0x00);
+	ares_dsi_reset_engine(r);
+
+	writel(0U, r->dsi + 0x14); /* CMD_MODE */
+	writel(readl(r->dsi + 0x104) | BIT(0), r->dsi + 0x104); /* LC_HS_TX_EN=1 */
 	udelay(20);
+
+	if (READ_ONCE(r->te_sync) && r->panel_on)
+		writel(ares_dsi_txrx_desired(r, true), r->dsi + 0x18);
+	{
+		unsigned long flags;
+
+		spin_lock_irqsave(&r->inten_lock, flags);
+		if (r->vblank_enabled && !(r->inten_mask & BIT(2))) {
+			writel(~(u32)BIT(2), r->dsi + 0x0c);
+			r->inten_mask |= BIT(2);
+			writel(r->inten_mask, r->dsi + 0x08);
+		}
+		spin_unlock_irqrestore(&r->inten_lock, flags);
+	}
 
 	r->mipi_rate_mbps = ares_mipi_tx_read_rate_mbps(r);
 	r->max_frame_us = 0;
-	/* Keep panel 0xC3 receiver calibration matched to active MIPI speed */
+	/* Keep panel 0x2F & 0xC3 receiver calibration matched to active MIPI speed */
 	(void)ares_retained_apply_panel_fps_locked(r, r->panel_fps);
-	pr_info("ares-lk-drm: MIPI_TX0 rate switched to req=%uMbps actual=%uMbps (con0=%#x con1=%#x)\n",
-		rate_mbps, r->mipi_rate_mbps,
+	pr_info("ares-lk-drm: MIPI_TX0 rate switched req=%uMbps actual=%uMbps ulps=%d,%d (con0=%#x con1=%#x)\n",
+		rate_mbps, r->mipi_rate_mbps, ulps_in_ret, ulps_out_ret,
 		readl(r->mipi_tx + 0x2c), readl(r->mipi_tx + 0x30));
 	return 0;
 }
@@ -785,7 +1121,12 @@ static int ares_retained_set_panel_fps(struct ares_retained *r, u32 fps)
 		goto out;
 	}
 	r->panel_fps = fps;
-	ret = ares_retained_set_mipi_rate_locked(r, target_rate);
+	/* Stock 4.14 mtk_drm_crtc.c:2496-2506: update RDMA golden settings for new FPS */
+	ret = ares_retained_quiesce(r);
+	if (!ret) {
+		ares_retained_apply_rdma_golden_locked(r, fps);
+		ret = ares_retained_set_mipi_rate_locked(r, target_rate);
+	}
 	if (!ret)
 		ares_fts_set_fps(fps);
 out:
@@ -859,6 +1200,7 @@ static int ares_retained_panel(struct ares_retained *r, bool on)
 		usleep_range(20000, 22000);
 		r->panel_on = true;
 		r->panel_on_count++;
+		ares_retained_apply_rdma_golden_locked(r, r->panel_fps);
 		(void)ares_retained_apply_panel_fps_locked(r, r->panel_fps);
 		if (r->brightness > 0)
 			ares_retained_send_brightness_locked(r, r->brightness);
@@ -1008,8 +1350,7 @@ static int ares_retained_tune(struct ares_retained *r, const char *cmd)
 		writel(0xdfff0fffU, r->rdma + 0x30);
 		writel(0x1fff0fffU, r->rdma + 0x34);
 	} else if (!strcmp(cmd, "rdma_ultra=0")) {
-		writel(0x43a1037dU, r->rdma + 0x30);
-		writel(0x437d0346U, r->rdma + 0x34);
+		ares_retained_apply_rdma_golden_locked(r, r->panel_fps);
 	} else if (!strcmp(cmd, "mipi_ssc=0") && r->mipi_tx) {
 		writel(0, r->mipi_tx + 0x34);
 	} else if (!strcmp(cmd, "disp_clk=546")) {

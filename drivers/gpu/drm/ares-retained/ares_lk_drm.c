@@ -213,7 +213,17 @@ struct ares_lk_device {
 	struct kthread_worker *scanout_worker;
 	struct kthread_work scanout_work;
 	spinlock_t scanout_lock;
+	/* Per-commit staging filled in plane_update, committed in crtc_atomic_flush */
+	struct drm_framebuffer *staged_fb;
+	u32 staged_addr;
+	u32 staged_pitch;
+	u32 staged_format;
+	bool staged_opaque;
+	bool staged_need_sync;
+	bool staged_valid;
+	/* Queued work item handed off to ares-scanout */
 	struct drm_framebuffer *queued_fb;
+	struct drm_pending_vblank_event *queued_event;
 	u32 queued_addr;
 	u32 queued_pitch;
 	u32 queued_format;
@@ -604,21 +614,64 @@ static void ares_latch_fault(struct ares_lk_device *sdev, int error)
 	}
 }
 
+static void ares_send_vblank_event(struct drm_crtc *crtc,
+				   struct drm_pending_vblank_event *event)
+{
+	unsigned long flags;
+
+	if (!event)
+		return;
+	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+	drm_crtc_send_vblank_event(crtc, event);
+	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+}
+
+static void ares_fail_vblank_event(struct drm_device *dev,
+				   struct drm_pending_vblank_event *event,
+				   int error)
+{
+	if (!event)
+		return;
+	if (event->base.completion) {
+		complete_all(event->base.completion);
+		event->base.completion_release(event->base.completion);
+		event->base.completion = NULL;
+	}
+	if (event->base.fence) {
+		dma_fence_set_error(event->base.fence, error);
+		dma_fence_signal(event->base.fence);
+	}
+	drm_event_cancel_free(dev, &event->base);
+}
+
 static void ares_scanout_flush(struct ares_lk_device *sdev, bool drop_queued)
 {
-	struct drm_framebuffer *dropped = NULL;
+	struct drm_framebuffer *dropped_fb = NULL;
+	struct drm_framebuffer *dropped_staged = NULL;
+	struct drm_pending_vblank_event *dropped_ev = NULL;
 	unsigned long flags;
 
 	if (drop_queued) {
 		spin_lock_irqsave(&sdev->scanout_lock, flags);
+		if (sdev->staged_valid) {
+			dropped_staged = sdev->staged_fb;
+			sdev->staged_fb = NULL;
+			sdev->staged_valid = false;
+		}
 		if (sdev->queued_valid) {
-			dropped = sdev->queued_fb;
+			dropped_fb = sdev->queued_fb;
+			dropped_ev = sdev->queued_event;
 			sdev->queued_fb = NULL;
+			sdev->queued_event = NULL;
 			sdev->queued_valid = false;
 		}
 		spin_unlock_irqrestore(&sdev->scanout_lock, flags);
-		if (dropped)
-			drm_framebuffer_put(dropped);
+		if (dropped_staged)
+			drm_framebuffer_put(dropped_staged);
+		if (dropped_fb)
+			drm_framebuffer_put(dropped_fb);
+		if (dropped_ev)
+			ares_send_vblank_event(&sdev->crtc, dropped_ev);
 	}
 	if (sdev->scanout_worker)
 		kthread_flush_work(&sdev->scanout_work);
@@ -631,6 +684,7 @@ static void ares_scanout_work_fn(struct kthread_work *work)
 
 	for (;;) {
 		struct drm_framebuffer *fb = NULL;
+		struct drm_pending_vblank_event *ev = NULL;
 		u32 addr = 0, pitch = 0, format = 0;
 		bool opaque = true;
 		unsigned long flags;
@@ -639,20 +693,27 @@ static void ares_scanout_work_fn(struct kthread_work *work)
 		spin_lock_irqsave(&sdev->scanout_lock, flags);
 		if (sdev->queued_valid) {
 			fb = sdev->queued_fb;
+			ev = sdev->queued_event;
 			addr = sdev->queued_addr;
 			pitch = sdev->queued_pitch;
 			format = sdev->queued_format;
 			opaque = sdev->queued_opaque;
 			sdev->queued_fb = NULL;
+			sdev->queued_event = NULL;
 			sdev->queued_valid = false;
 		}
 		spin_unlock_irqrestore(&sdev->scanout_lock, flags);
 
-		if (!fb)
+		if (!fb) {
+			if (ev)
+				ares_send_vblank_event(&sdev->crtc, ev);
 			break;
+		}
 
-		if (READ_ONCE(sdev->retained->fault)) {
+		ret = READ_ONCE(sdev->retained->fault);
+		if (ret) {
 			drm_framebuffer_put(fb);
+			ares_fail_vblank_event(&sdev->sysfb.dev, ev, ret);
 			continue;
 		}
 
@@ -662,8 +723,14 @@ static void ares_scanout_work_fn(struct kthread_work *work)
 			ares_release_scanout(sdev);
 			sdev->scanout_fb = sdev->pending_fb;
 			sdev->pending_fb = NULL;
+			/*
+			 * Signal OUT_FENCE & flip_done ONLY AFTER DSI_DONE + dma_idle
+			 * so HWC/Panfrost can never reuse an active scanout buffer.
+			 */
+			ares_send_vblank_event(&sdev->crtc, ev);
 		} else {
 			ares_latch_fault(sdev, ret);
+			ares_fail_vblank_event(&sdev->sysfb.dev, ev, ret);
 			drm_err_once(&sdev->sysfb.dev,
 				     "retained DSI frame failed: %d; scanout stopped\n", ret);
 		}
@@ -675,7 +742,7 @@ static void ares_plane_update(struct drm_plane *plane, struct drm_atomic_state *
 	struct ares_lk_device *sdev = container_of(plane->dev, struct ares_lk_device, sysfb.dev);
 	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
 	struct drm_crtc_state *old_crtc_state, *new_crtc_state;
-	struct drm_framebuffer *old_queued = NULL;
+	struct drm_framebuffer *old_staged = NULL;
 	unsigned long flags;
 	bool need_sync;
 	u32 address, pitch;
@@ -713,37 +780,29 @@ static void ares_plane_update(struct drm_plane *plane, struct drm_atomic_state *
 	}
 
 	/*
-	 * Wake-up frame (!old_crtc_state->active) must finish synchronously
-	 * before ares_crtc_enable() sends SLPOUT/DISPON (requires fresh_frame).
-	 * Steady-state frames run asynchronously on the RT scanout worker so
-	 * Panfrost/SurfaceFlinger overlap with DSI scanout.
+	 * Wake-up and modeset frames finish synchronously in crtc_atomic_flush()
+	 * before ares_crtc_enable() sends SLPOUT/DISPON or switches MIPI rate.
+	 * Steady-state frames hand off to ares-scanout paired with crtc->state->event
+	 * so OUT_FENCE signals only after DSI_DONE + dma_idle.
 	 */
-	need_sync = !old_crtc_state || !old_crtc_state->active || !sdev->scanout_worker;
+	need_sync = !old_crtc_state || !old_crtc_state->active ||
+		    drm_atomic_crtc_needs_modeset(new_crtc_state) ||
+		    !sdev->scanout_worker;
 	drm_framebuffer_get(new_state->fb);
 	spin_lock_irqsave(&sdev->scanout_lock, flags);
-	if (sdev->queued_valid)
-		old_queued = sdev->queued_fb;
-	sdev->queued_fb = new_state->fb;
-	sdev->queued_addr = address;
-	sdev->queued_pitch = pitch;
-	sdev->queued_format = new_state->fb->format->format;
-	sdev->queued_opaque = true;
-	sdev->queued_valid = true;
+	if (sdev->staged_valid)
+		old_staged = sdev->staged_fb;
+	sdev->staged_fb = new_state->fb;
+	sdev->staged_addr = address;
+	sdev->staged_pitch = pitch;
+	sdev->staged_format = new_state->fb->format->format;
+	sdev->staged_opaque = true;
+	sdev->staged_need_sync = need_sync;
+	sdev->staged_valid = true;
 	spin_unlock_irqrestore(&sdev->scanout_lock, flags);
 
-	if (old_queued)
-		drm_framebuffer_put(old_queued);
-
-	if (sdev->scanout_worker) {
-		kthread_queue_work(sdev->scanout_worker, &sdev->scanout_work);
-		if (need_sync) {
-			kthread_flush_work(&sdev->scanout_work);
-			ret = READ_ONCE(sdev->retained->fault);
-		}
-	} else {
-		ares_scanout_work_fn(&sdev->scanout_work);
-		ret = READ_ONCE(sdev->retained->fault);
-	}
+	if (old_staged)
+		drm_framebuffer_put(old_staged);
 failed:
 	if (ret) {
 		ares_latch_fault(sdev, ret);
@@ -854,19 +913,55 @@ static void ares_crtc_disable_vblank(struct drm_crtc *crtc)
 
 static void ares_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_state *state)
 {
-	struct drm_pending_vblank_event *event;
+	struct ares_lk_device *sdev = container_of(crtc->dev, struct ares_lk_device, sysfb.dev);
+	struct drm_pending_vblank_event *event = NULL;
+	struct drm_pending_vblank_event *old_ev = NULL;
+	struct drm_framebuffer *old_fb = NULL;
+	bool has_staged = false;
+	bool need_sync = false;
 	unsigned long flags;
 
 	spin_lock_irqsave(&crtc->dev->event_lock, flags);
 	event = crtc->state->event;
-	if (event) {
-		crtc->state->event = NULL;
-		if (drm_dev_has_vblank(crtc->dev) && drm_crtc_vblank_get(crtc) == 0)
-			drm_crtc_arm_vblank_event(crtc, event);
-		else
-			drm_crtc_send_vblank_event(crtc, event);
-	}
+	crtc->state->event = NULL;
 	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+
+	spin_lock_irqsave(&sdev->scanout_lock, flags);
+	if (sdev->staged_valid) {
+		has_staged = true;
+		need_sync = sdev->staged_need_sync;
+		if (sdev->queued_valid) {
+			old_fb = sdev->queued_fb;
+			old_ev = sdev->queued_event;
+		}
+		sdev->queued_fb = sdev->staged_fb;
+		sdev->queued_event = event;
+		sdev->queued_addr = sdev->staged_addr;
+		sdev->queued_pitch = sdev->staged_pitch;
+		sdev->queued_format = sdev->staged_format;
+		sdev->queued_opaque = sdev->staged_opaque;
+		sdev->queued_valid = true;
+		sdev->staged_fb = NULL;
+		sdev->staged_valid = false;
+	}
+	spin_unlock_irqrestore(&sdev->scanout_lock, flags);
+
+	if (old_fb)
+		drm_framebuffer_put(old_fb);
+	if (old_ev)
+		ares_send_vblank_event(crtc, old_ev);
+
+	if (has_staged) {
+		if (sdev->scanout_worker) {
+			kthread_queue_work(sdev->scanout_worker, &sdev->scanout_work);
+			if (need_sync)
+				kthread_flush_work(&sdev->scanout_work);
+		} else {
+			ares_scanout_work_fn(&sdev->scanout_work);
+		}
+	} else if (event) {
+		ares_send_vblank_event(crtc, event);
+	}
 }
 
 static void ares_crtc_enable(struct drm_crtc *crtc, struct drm_atomic_state *state)
@@ -877,6 +972,8 @@ static void ares_crtc_enable(struct drm_crtc *crtc, struct drm_atomic_state *sta
 	int fps = drm_mode_vrefresh(&new_crtc_state->mode);
 	u32 target_fps = (fps >= 90) ? 120 : 60;
 
+	/* Ensure any pending/wake-up scanout finishes before panel/MIPI state change. */
+	ares_scanout_flush(sdev, false);
 	if (!old_crtc_state || !old_crtc_state->active)
 		ares_crtc_panel(crtc, state, true);
 	(void)ares_retained_set_panel_fps(sdev->retained, target_fps);
