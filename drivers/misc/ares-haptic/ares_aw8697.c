@@ -518,8 +518,8 @@ static int aw_f0_calibration(struct ares_aw8697 *aw)
 	aw_stop(aw);
 
 	if (!f0_reg || !aw->cfg.f0_coeff) {
-		dev_info(aw->dev, "f0 calibration fallback to preset %u (0.1Hz)\n",
-			 aw->cfg.f0_pre);
+		dev_dbg(aw->dev, "f0 calibration fallback to preset %u (0.1Hz)\n",
+			aw->cfg.f0_pre);
 		return 0;
 	}
 
@@ -540,8 +540,8 @@ static int aw_f0_calibration(struct ares_aw8697 *aw)
 	aw->f0_calib_lra = trim;
 	aw_write_reg(aw, AW8697_REG_TRIM_LRA, (u8)trim);
 
-	dev_info(aw->dev, "f0 calibrated: %u (0.1Hz), trim=0x%02x\n",
-		 aw->f0, (u8)trim);
+	dev_dbg(aw->dev, "f0 calibrated: %u (0.1Hz), trim=0x%02x\n",
+		aw->f0, (u8)trim);
 	return 0;
 }
 
@@ -584,7 +584,7 @@ static int aw_read_chipid(struct ares_aw8697 *aw)
 		aw_hw_reset(aw);
 		ret = aw_read_reg(aw, AW8697_REG_ID, &id);
 		if (ret == 0 && id == AW8697_CHIPID) {
-			dev_info(aw->dev, "detected AW8697 (chip id 0x%02x)\n", id);
+			dev_dbg(aw->dev, "detected AW8697 (chip id 0x%02x)\n", id);
 			aw_write_reg(aw, AW8697_REG_ID, 0xaa); /* soft reset */
 			msleep(2);
 			return 0;
@@ -721,8 +721,8 @@ static void aw_ram_loaded(const struct firmware *fw, void *ctx)
 		aw->ram_checksum = calc_csum;
 		aw->ram_len = fw->size;
 		aw->ram_init = true;
-		dev_info(aw->dev, "loaded %s (%zu bytes, base=0x%04x, csum=0x%04x)\n",
-			 AW8697_RAM_FW_NAME, fw->size, base_addr, calc_csum);
+		dev_dbg(aw->dev, "loaded %s (%zu bytes, base=0x%04x, csum=0x%04x)\n",
+			AW8697_RAM_FW_NAME, fw->size, base_addr, calc_csum);
 	} else {
 		dev_err(aw->dev, "RAM upload failed: %d\n", ret);
 	}
@@ -1727,7 +1727,7 @@ static int ares_aw8697_probe(struct i2c_client *client)
 	/* Load /vendor/firmware/aw8697_haptic.bin asynchronously */
 	queue_delayed_work(aw->wq, &aw->ram_work, msecs_to_jiffies(200));
 
-	dev_info(dev, "probe ok (addr=0x%02x irq=%d f0=%u effects=%u)\n",
+	dev_dbg(dev, "probe ok (addr=0x%02x irq=%d f0=%u effects=%u)\n",
 		 client->addr, aw->irq, aw->f0, aw->effects_count);
 	return 0;
 
