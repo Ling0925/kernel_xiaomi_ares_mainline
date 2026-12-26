@@ -33,7 +33,9 @@
 #define MT6893_IMGSYS2_BASE		0x15820000UL
 #define MT6893_IPESYS_BASE		0x1b000000UL
 
-/* SPM power control bits (identical to mtk-pm-domains.c / mt6893-pm-domains.h) */
+/* SPM power control bits (identical to mtk-pm-domains.c / clk-mt6885-pg.c) */
+#define SPM_POWERON_CONFIG_EN		0x000
+#define SPM_PROJECT_CODE		0x0b16U
 #define SPM_PWR_STATUS			0x16c
 #define SPM_PWR_STATUS_2ND		0x170
 #define PWR_RST_B_BIT			BIT(0)
@@ -410,9 +412,16 @@ static int ares_pd_hw_on(const struct ares_pd_desc *pd)
 	u32 val;
 	int i, ret;
 
+	/* Enable SPM register control (matches clk-mt6885-pg.c) */
+	writel((SPM_PROJECT_CODE << 16) | BIT(0), g_pwr.spm + SPM_POWERON_CONFIG_EN);
+
 	/* Ensure topckgen mux clock is running before releasing bus protection */
 	if (pd->mux_id >= 0)
 		ares_topck_mux_enable(pd->mux_id, -1);
+	if (pd->domain_id == MT6893_POWER_DOMAIN_CAM) {
+		ares_topck_mux_enable(MUX_CCU, -1);
+		ares_topck_mux_enable(MUX_CAMTM, -1);
+	}
 
 	/* Ensure MMSYS SMI/IOMMU clocks stay ungated while MM domains are on */
 	if (g_pwr.mmsys)
@@ -464,18 +473,17 @@ static int ares_pd_hw_on(const struct ares_pd_desc *pd)
 		return ret;
 	}
 
-	/* Release bus protection in reverse order */
+	/*
+	 * Release bus protection in reverse order (Step 2 before Step 1).
+	 * On MT6885/MT6893 hardware (see 4.14 clk-mt6885-pg.c), CLR-ack polling
+	 * on STA1 is intentionally ignored because TOP_AXI_PROT_EN_MM/MM_2/2
+	 * bits share ports with downstream child domains that may still be off.
+	 */
 	for (i = (int)pd->num_bp - 1; i >= 0; i--) {
 		const struct ares_bp_step *bp = &pd->bp[i];
 
 		writel(bp->mask, g_pwr.infra + bp->clr_ofs);
-		ret = readl_poll_timeout_atomic(g_pwr.infra + bp->sta_ofs,
-						val, !(val & bp->mask),
-						10, 5000);
-		if (ret) {
-			pr_warn("ares_isp_mm: pd %s bp[%d] release timeout (sta=0x%x mask=0x%x)\n",
-				pd->name, i, val, bp->mask);
-		}
+		udelay(1);
 	}
 
 post_on:
@@ -549,6 +557,8 @@ static void ares_pd_hw_off(const struct ares_pd_desc *pd)
 
 	if (!ares_pd_hw_is_on(pd))
 		return;
+
+	writel((SPM_PROJECT_CODE << 16) | BIT(0), g_pwr.spm + SPM_POWERON_CONFIG_EN);
 
 	/* Enable bus protection in forward order */
 	for (i = 0; i < (int)pd->num_bp; i++) {

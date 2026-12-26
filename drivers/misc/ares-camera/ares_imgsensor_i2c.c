@@ -22,7 +22,7 @@
 
 #include "ares_imgsensor.h"
 
-#define IMGSENSOR_I2C_MAX_MSGS	64
+#define IMGSENSOR_I2C_MAX_CHUNK	8
 
 static struct i2c_client *g_sensor_clients[ARES_SENSOR_COUNT];
 static struct ares_imgsensor_i2c_cfg *g_active_i2c_cfg;
@@ -58,6 +58,45 @@ static int sensor_i2c_read(struct ares_imgsensor_i2c_cfg *cfg,
 
 	client = cfg->client;
 
+	/*
+	 * Chunk large 16-bit-addressed reads (e.g. OV64B40 PDC/XTALK EEPROM
+	 * tables) into <=8-byte WRRD transfers (num=2, auto_restart=0).
+	 */
+	if (tx_len == 2 && rx_len > IMGSENSOR_I2C_MAX_CHUNK) {
+		u16 base_reg = ((u16)tx[0] << 8) | tx[1];
+		u16 pos = 0;
+
+		mutex_lock(&cfg->lock);
+		while (pos < rx_len) {
+			u16 reg = (u16)(base_reg + pos);
+			u16 chunk = min_t(u16, rx_len - pos,
+					  IMGSENSOR_I2C_MAX_CHUNK);
+			u8 cmd[2] = { (u8)(reg >> 8), (u8)(reg & 0xff) };
+
+			msgs[0].addr = id8 >> 1;
+			msgs[0].flags = 0;
+			msgs[0].len = 2;
+			msgs[0].buf = cmd;
+
+			msgs[1].addr = id8 >> 1;
+			msgs[1].flags = I2C_M_RD;
+			msgs[1].len = chunk;
+			msgs[1].buf = rx + pos;
+
+			ret = i2c_transfer(client->adapter, msgs, 2);
+			if (ret != 2) {
+				if (!cfg->filter_msg)
+					pr_err_ratelimited("ares-imgsensor: I2C read fail addr=0x%02x reg=0x%04x ret=%d\n",
+							   id8 >> 1, reg, ret);
+				mutex_unlock(&cfg->lock);
+				return -1;
+			}
+			pos += chunk;
+		}
+		mutex_unlock(&cfg->lock);
+		return 0;
+	}
+
 	msgs[0].addr = id8 >> 1;
 	msgs[0].flags = 0;
 	msgs[0].len = tx_len;
@@ -84,7 +123,6 @@ static int sensor_i2c_read(struct ares_imgsensor_i2c_cfg *cfg,
 static int sensor_i2c_write(struct ares_imgsensor_i2c_cfg *cfg,
 			    u8 *data, u32 total_len, u16 per_cycle, u16 id8)
 {
-	struct i2c_msg msgs[IMGSENSOR_I2C_MAX_MSGS];
 	struct i2c_client *client;
 	u8 *ptr = data;
 	u8 *end = data + total_len;
@@ -95,29 +133,66 @@ static int sensor_i2c_write(struct ares_imgsensor_i2c_cfg *cfg,
 
 	client = cfg->client;
 
+	/*
+	 * Multi-channel MT6893 I2C controllers (mediatek,mt6893-i2c9 on
+	 * i2c2/i2c4/i2c8) time out on multi-message auto_restart writes
+	 * (num > 1). Issue each register write as a single-message (num == 1)
+	 * <=8-byte transfer.
+	 */
 	mutex_lock(&cfg->lock);
 	while (ptr < end) {
-		int n = 0;
+		u16 len = min_t(u32, (u32)(end - ptr), per_cycle);
 
-		while (ptr < end && n < IMGSENSOR_I2C_MAX_MSGS) {
-			u16 len = min_t(u32, (u32)(end - ptr), per_cycle);
+		if (len <= IMGSENSOR_I2C_MAX_CHUNK) {
+			struct i2c_msg msg = {
+				.addr = id8 >> 1,
+				.flags = 0,
+				.len = len,
+				.buf = ptr,
+			};
 
-			msgs[n].addr = id8 >> 1;
-			msgs[n].flags = 0;
-			msgs[n].len = len;
-			msgs[n].buf = ptr;
-			ptr += len;
-			n++;
+			ret = i2c_transfer(client->adapter, &msg, 1);
+			if (ret != 1) {
+				if (!cfg->filter_msg)
+					pr_err_ratelimited("ares-imgsensor: I2C write fail addr=0x%02x len=%u ret=%d\n",
+							   id8 >> 1, len, ret);
+				mutex_unlock(&cfg->lock);
+				return -1;
+			}
+		} else {
+			/* Contiguous 16-bit-addr burst > 8 bytes: split into <=8-byte chunks */
+			u16 base_reg = ((u16)ptr[0] << 8) | ptr[1];
+			u16 payload_len = len - 2;
+			u16 pos = 0;
+
+			while (pos < payload_len) {
+				u16 reg = (u16)(base_reg + pos);
+				u16 chunk = min_t(u16, payload_len - pos,
+						  IMGSENSOR_I2C_MAX_CHUNK - 2);
+				u8 buf[IMGSENSOR_I2C_MAX_CHUNK];
+				struct i2c_msg msg = {
+					.addr = id8 >> 1,
+					.flags = 0,
+					.len = 2 + chunk,
+					.buf = buf,
+				};
+
+				buf[0] = (u8)(reg >> 8);
+				buf[1] = (u8)(reg & 0xff);
+				memcpy(buf + 2, ptr + 2 + pos, chunk);
+
+				ret = i2c_transfer(client->adapter, &msg, 1);
+				if (ret != 1) {
+					if (!cfg->filter_msg)
+						pr_err_ratelimited("ares-imgsensor: I2C burst write fail addr=0x%02x reg=0x%04x ret=%d\n",
+								   id8 >> 1, reg, ret);
+					mutex_unlock(&cfg->lock);
+					return -1;
+				}
+				pos += chunk;
+			}
 		}
-
-		ret = i2c_transfer(client->adapter, msgs, n);
-		if (ret != n) {
-			if (!cfg->filter_msg)
-				pr_err_ratelimited("ares-imgsensor: I2C write fail addr=0x%02x ret=%d/%d\n",
-						   id8 >> 1, ret, n);
-			mutex_unlock(&cfg->lock);
-			return -1;
-		}
+		ptr += len;
 	}
 	mutex_unlock(&cfg->lock);
 	return 0;

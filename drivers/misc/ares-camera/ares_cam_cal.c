@@ -29,7 +29,7 @@
 
 #define MAX_EEPROM_NUMBER	5
 #define MAX_EEPROM_SIZE_16K	0x4000
-#define EEPROM_CHUNK_SIZE	32
+#define EEPROM_CHUNK_SIZE	8
 
 struct ares_cal_sensor_entry {
 	u32 sensor_id;
@@ -47,8 +47,10 @@ static const struct ares_cal_sensor_entry ares_cal_list[] = {
 struct ares_eeprom_dev {
 	bool present;
 	unsigned int index;
+	int alias_idx;
 	struct i2c_client *client;
 	struct mutex lock;
+	struct mutex *lock_ptr;
 	dev_t dev_no;
 	struct cdev cdev;
 	struct device *chr_dev;
@@ -121,7 +123,7 @@ static int eeprom_read_region(struct ares_eeprom_dev *edev, u32 sensor_id,
 
 	addr7 = ent ? (ent->slave_addr_8bit >> 1) : edev->client->addr;
 
-	mutex_lock(&edev->lock);
+	mutex_lock(edev->lock_ptr);
 	while (pos < size) {
 		u16 chunk = min_t(u32, size - pos, EEPROM_CHUNK_SIZE);
 
@@ -132,7 +134,7 @@ static int eeprom_read_region(struct ares_eeprom_dev *edev, u32 sensor_id,
 			break;
 		pos += chunk;
 	}
-	mutex_unlock(&edev->lock);
+	mutex_unlock(edev->lock_ptr);
 
 	return ret ? ret : (int)pos;
 }
@@ -346,13 +348,72 @@ static int eeprom_ensure_legacy_locked(void)
 	return 0;
 }
 
+static int eeprom_register_slot_locked(unsigned int index,
+				       struct i2c_client *client,
+				       struct mutex *shared_lock)
+{
+	struct ares_eeprom_dev *edev = &g_eeproms[index];
+	char devname[32];
+	int ret;
+
+	if (edev->present)
+		return -EBUSY;
+
+	edev->index = index;
+	edev->alias_idx = -1;
+	edev->client = client;
+	mutex_init(&edev->lock);
+	edev->lock_ptr = shared_lock ? shared_lock : &edev->lock;
+
+	snprintf(devname, sizeof(devname), "camera_eeprom%u", index);
+	ret = alloc_chrdev_region(&edev->dev_no, 0, 1, devname);
+	if (ret)
+		return ret;
+
+	cdev_init(&edev->cdev, &eeprom_v2_fops);
+	edev->cdev.owner = THIS_MODULE;
+	ret = cdev_add(&edev->cdev, edev->dev_no, 1);
+	if (ret) {
+		unregister_chrdev_region(edev->dev_no, 1);
+		return ret;
+	}
+
+	edev->chr_dev = device_create(g_eeprom_class, &client->dev, edev->dev_no,
+				      NULL, "%s", devname);
+	if (IS_ERR(edev->chr_dev)) {
+		ret = PTR_ERR(edev->chr_dev);
+		edev->chr_dev = NULL;
+		cdev_del(&edev->cdev);
+		unregister_chrdev_region(edev->dev_no, 1);
+		return ret;
+	}
+
+	edev->present = true;
+	return 0;
+}
+
+static void eeprom_unregister_slot_locked(unsigned int index)
+{
+	struct ares_eeprom_dev *edev = &g_eeproms[index];
+
+	if (!edev->present)
+		return;
+
+	device_destroy(g_eeprom_class, edev->dev_no);
+	cdev_del(&edev->cdev);
+	unregister_chrdev_region(edev->dev_no, 1);
+	edev->client = NULL;
+	edev->lock_ptr = NULL;
+	edev->alias_idx = -1;
+	edev->present = false;
+}
+
 static int ares_eeprom_probe(struct i2c_client *client)
 {
 	const char *name = client->dev.of_node->name;
 	const char *prefix = "camera_eeprom";
 	unsigned int index = 0;
 	struct ares_eeprom_dev *edev;
-	char devname[32];
 	int ret;
 
 	if (strncmp(name, prefix, strlen(prefix)) != 0 ||
@@ -369,49 +430,33 @@ static int ares_eeprom_probe(struct i2c_client *client)
 		return ret;
 	}
 
+	ret = eeprom_register_slot_locked(index, client, NULL);
+	if (ret) {
+		mutex_unlock(&g_cal_lock);
+		return ret;
+	}
+
 	edev = &g_eeproms[index];
-	if (edev->present) {
-		mutex_unlock(&g_cal_lock);
-		return -EBUSY;
-	}
-
-	edev->index = index;
-	edev->client = client;
-	mutex_init(&edev->lock);
-
-	snprintf(devname, sizeof(devname), "camera_eeprom%u", index);
-	ret = alloc_chrdev_region(&edev->dev_no, 0, 1, devname);
-	if (ret) {
-		mutex_unlock(&g_cal_lock);
-		return ret;
-	}
-
-	cdev_init(&edev->cdev, &eeprom_v2_fops);
-	edev->cdev.owner = THIS_MODULE;
-	ret = cdev_add(&edev->cdev, edev->dev_no, 1);
-	if (ret) {
-		unregister_chrdev_region(edev->dev_no, 1);
-		mutex_unlock(&g_cal_lock);
-		return ret;
-	}
-
-	edev->chr_dev = device_create(g_eeprom_class, &client->dev, edev->dev_no,
-				      NULL, "%s", devname);
-	if (IS_ERR(edev->chr_dev)) {
-		ret = PTR_ERR(edev->chr_dev);
-		edev->chr_dev = NULL;
-		cdev_del(&edev->cdev);
-		unregister_chrdev_region(edev->dev_no, 1);
-		mutex_unlock(&g_cal_lock);
-		return ret;
-	}
-
-	edev->present = true;
 	i2c_set_clientdata(client, edev);
+
+	/*
+	 * Stock dtbo_a enables both camera_eeprom4@51 and camera_eeprom1@51
+	 * at the same i2c4@0x51 address, so i2c core binds camera_eeprom4 first.
+	 * Mirror it as /dev/camera_eeprom1 so front camera (DUAL_CAMERA_SUB_SENSOR)
+	 * OTP reads succeed via both v2 (/dev/camera_eeprom1) and /dev/CAM_CAL_DRV.
+	 */
+	if (index == 4 && !g_eeproms[1].present) {
+		if (eeprom_register_slot_locked(1, client, &edev->lock) == 0) {
+			edev->alias_idx = 1;
+			dev_info(&client->dev,
+				 "aliased read-only /dev/camera_eeprom1 -> camera_eeprom4 (addr=0x%02x)\n",
+				 client->addr);
+		}
+	}
 	mutex_unlock(&g_cal_lock);
 
-	dev_info(&client->dev, "registered read-only /dev/%s (addr=0x%02x)\n",
-		 devname, client->addr);
+	dev_info(&client->dev, "registered read-only /dev/camera_eeprom%u (addr=0x%02x)\n",
+		 index, client->addr);
 	return 0;
 }
 
@@ -423,13 +468,9 @@ static void ares_eeprom_remove(struct i2c_client *client)
 		return;
 
 	mutex_lock(&g_cal_lock);
-	if (edev->present) {
-		device_destroy(g_eeprom_class, edev->dev_no);
-		cdev_del(&edev->cdev);
-		unregister_chrdev_region(edev->dev_no, 1);
-		edev->client = NULL;
-		edev->present = false;
-	}
+	if (edev->alias_idx >= 0)
+		eeprom_unregister_slot_locked((unsigned int)edev->alias_idx);
+	eeprom_unregister_slot_locked(edev->index);
 	mutex_unlock(&g_cal_lock);
 }
 

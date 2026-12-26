@@ -24,6 +24,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_gpio.h>
+#include <linux/of_irq.h>
 #include <linux/pm_wakeup.h>
 #include <linux/poll.h>
 #include <linux/slab.h>
@@ -163,6 +164,12 @@ static ssize_t st21nfc_read(struct file *filp, char __user *buf,
 		return 0;
 
 	mutex_lock(&st->read_mutex);
+	if (st->gpiod_irq && gpiod_get_value_cansleep(st->gpiod_irq) == 0) {
+		memset(st->buffer, ST21NFC_IDLE_CHAR, count);
+		ret = copy_to_user(buf, st->buffer, count) ? -EFAULT : (int)count;
+		mutex_unlock(&st->read_mutex);
+		return ret;
+	}
 	ret = i2c_master_recv(st->client, st->buffer, count);
 	if (ret >= 0 && st->header_state) {
 		for (idle = 0; idle < ret && st->buffer[idle] == ST21NFC_IDLE_CHAR; idle++)
@@ -366,8 +373,10 @@ static int ares_st21nfc_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
 	struct device_node *np = dev->of_node;
+	struct device_node *gpio_np = NULL;
+	struct device_node *irq_np = NULL;
 	struct ares_st21nfc *st;
-	int gpio, ret;
+	int gpio_irq = -EINVAL, gpio_rst = -EINVAL, ret;
 
 	if (!i2c_check_functionality(client->adapter, I2C_FUNC_I2C))
 		return -EIO;
@@ -385,23 +394,50 @@ static int ares_st21nfc_probe(struct i2c_client *client)
 	spin_lock_init(&st->irq_lock);
 	i2c_set_clientdata(client, st);
 
-	gpio = of_get_named_gpio(np, "gpio-irq-std", 0);
-	if (gpio >= 0) {
-		ret = devm_gpio_request_one(dev, gpio, GPIOF_IN, "st21nfc_irq");
-		if (ret)
-			return dev_err_probe(dev, ret, "request irq gpio %d\n", gpio);
-		st->gpiod_irq = gpio_to_desc(gpio);
+	/*
+	 * Stock MTK DT splits NFC GPIOs onto /nfc ("mediatek,nfc-gpio-v2") and
+	 * EINT onto /irq_nfc ("mediatek,irq_nfc-eint"), while LK may leave
+	 * i2c6/nfc@08 (without GPIO properties) active ahead of st21nfc@08.
+	 */
+	gpio_irq = of_get_named_gpio(np, "gpio-irq-std", 0);
+	gpio_rst = of_get_named_gpio(np, "gpio-rst-std", 0);
+	if (!gpio_is_valid(gpio_irq) || !gpio_is_valid(gpio_rst)) {
+		gpio_np = of_find_compatible_node(NULL, NULL, "mediatek,nfc-gpio-v2");
+		if (gpio_np) {
+			if (!gpio_is_valid(gpio_irq))
+				gpio_irq = of_get_named_gpio(gpio_np, "gpio-irq-std", 0);
+			if (!gpio_is_valid(gpio_rst))
+				gpio_rst = of_get_named_gpio(gpio_np, "gpio-rst-std", 0);
+			of_node_put(gpio_np);
+		}
 	}
 
-	gpio = of_get_named_gpio(np, "gpio-rst-std", 0);
-	if (gpio >= 0) {
-		ret = devm_gpio_request_one(dev, gpio, GPIOF_OUT_INIT_HIGH, "st21nfc_rst");
+	if (gpio_is_valid(gpio_irq)) {
+		ret = devm_gpio_request_one(dev, gpio_irq, GPIOF_IN, "st21nfc_irq");
 		if (ret)
-			return dev_err_probe(dev, ret, "request rst gpio %d\n", gpio);
-		st->gpiod_reset = gpio_to_desc(gpio);
+			return dev_err_probe(dev, ret, "request irq gpio %d\n", gpio_irq);
+		st->gpiod_irq = gpio_to_desc(gpio_irq);
+	} else {
+		dev_warn(dev, "no valid gpio-irq-std in DT\n");
+	}
+
+	if (gpio_is_valid(gpio_rst)) {
+		ret = devm_gpio_request_one(dev, gpio_rst, GPIOF_OUT_INIT_HIGH, "st21nfc_rst");
+		if (ret)
+			return dev_err_probe(dev, ret, "request rst gpio %d\n", gpio_rst);
+		st->gpiod_reset = gpio_to_desc(gpio_rst);
+	} else {
+		dev_warn(dev, "no valid gpio-rst-std in DT\n");
 	}
 
 	st->irq = client->irq;
+	if (st->irq <= 0) {
+		irq_np = of_find_compatible_node(NULL, NULL, "mediatek,irq_nfc-eint");
+		if (irq_np) {
+			st->irq = irq_of_parse_and_map(irq_np, 0);
+			of_node_put(irq_np);
+		}
+	}
 	if (st->irq <= 0 && st->gpiod_irq)
 		st->irq = gpiod_to_irq(st->gpiod_irq);
 
@@ -418,8 +454,8 @@ static int ares_st21nfc_probe(struct i2c_client *client)
 		dev_warn(dev, "sysfs group add failed: %d\n", ret);
 
 	device_init_wakeup(dev, true);
-	dev_info(dev, "probe ok (/dev/st21nfc, addr=0x%02x irq=%d)\n",
-		 client->addr, st->irq);
+	dev_info(dev, "probe ok (/dev/st21nfc, addr=0x%02x irq=%d gpio_irq=%d gpio_rst=%d)\n",
+		 client->addr, st->irq, gpio_irq, gpio_rst);
 	return 0;
 }
 
