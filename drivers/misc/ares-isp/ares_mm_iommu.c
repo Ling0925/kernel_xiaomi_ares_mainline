@@ -123,6 +123,7 @@ static void ares_iommu_tlb_flush_range_hw(struct ares_iommu_hw *hw,
 
 static void ares_tlb_flush_all(void *cookie)
 {
+	ares_mm_ensure_disp_iommu_clk();
 	ares_iommu_tlb_flush_all_hw(&g_mmu.hw[0]);
 	if (ares_mm_power_is_on(MT6893_POWER_DOMAIN_MDP))
 		ares_iommu_tlb_flush_all_hw(&g_mmu.hw[1]);
@@ -131,6 +132,7 @@ static void ares_tlb_flush_all(void *cookie)
 static void ares_tlb_flush_walk(unsigned long iova, size_t size,
 				size_t granule, void *cookie)
 {
+	ares_mm_ensure_disp_iommu_clk();
 	ares_iommu_tlb_flush_range_hw(&g_mmu.hw[0], iova, size);
 	if (ares_mm_power_is_on(MT6893_POWER_DOMAIN_MDP))
 		ares_iommu_tlb_flush_range_hw(&g_mmu.hw[1], iova, size);
@@ -153,6 +155,11 @@ static irqreturn_t ares_iommu_isr(int irq, void *dev_id)
 	int m4u_id = (int)(uintptr_t)dev_id;
 	struct ares_iommu_hw *hw = &g_mmu.hw[m4u_id];
 	u32 int_state, fault_va, fault_pa, regval;
+
+	if (!hw->base || !hw->hw_ready)
+		return IRQ_NONE;
+	if (m4u_id == 1 && !ares_mm_power_is_on(MT6893_POWER_DOMAIN_MDP))
+		return IRQ_NONE;
 
 	int_state = readl_relaxed(hw->base + REG_MMU_FAULT_ST1);
 	if (!int_state)
@@ -203,6 +210,9 @@ void ares_mm_iommu_hw_restore(int m4u_id)
 	if (!hw->base)
 		return;
 
+	if (m4u_id == 0)
+		ares_mm_ensure_disp_iommu_clk();
+
 	/* Program shared ARMv7s page table base address */
 	writel(g_mmu.pgcfg.arm_v7s_cfg.ttbr, hw->base + REG_MMU_PT_BASE_ADDR);
 
@@ -229,6 +239,19 @@ void ares_mm_iommu_hw_restore(int m4u_id)
 	ares_iommu_tlb_flush_all_hw(hw);
 }
 EXPORT_SYMBOL_GPL(ares_mm_iommu_hw_restore);
+
+void ares_mm_iommu_hw_suspend(int m4u_id)
+{
+	unsigned long flags;
+
+	if (!g_mmu.initialized || m4u_id < 0 || m4u_id > 1)
+		return;
+
+	spin_lock_irqsave(&g_mmu.hw[m4u_id].tlb_lock, flags);
+	g_mmu.hw[m4u_id].hw_ready = false;
+	spin_unlock_irqrestore(&g_mmu.hw[m4u_id].tlb_lock, flags);
+}
+EXPORT_SYMBOL_GPL(ares_mm_iommu_hw_suspend);
 
 static u64 normalize_reserve_addr(u64 addr)
 {
@@ -299,8 +322,11 @@ int ares_mm_iommu_map_sgt(struct sg_table *sgt, size_t size,
 						   pa + off, PAGE_SIZE, pgcount,
 						   IOMMU_READ | IOMMU_WRITE,
 						   GFP_ATOMIC, &pg_mapped);
-			if (ret)
+			if (ret || !pg_mapped) {
+				if (!ret)
+					ret = -EINVAL;
 				goto err_unmap;
+			}
 			cur_iova += pg_mapped;
 			off += pg_mapped;
 			mapped += pg_mapped;
@@ -392,6 +418,8 @@ int ares_mm_iommu_init(void)
 		return PTR_ERR(g_mmu.pdev);
 
 	g_mmu.dev = &g_mmu.pdev->dev;
+	g_mmu.dev->dma_mask = &g_mmu.dev->coherent_dma_mask;
+	g_mmu.dev->coherent_dma_mask = DMA_BIT_MASK(35);
 	dma_set_mask_and_coherent(g_mmu.dev, DMA_BIT_MASK(35));
 
 	g_mmu.protect_va = dma_alloc_coherent(g_mmu.dev, SZ_4K,

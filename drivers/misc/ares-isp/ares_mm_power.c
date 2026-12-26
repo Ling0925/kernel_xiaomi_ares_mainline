@@ -558,6 +558,9 @@ static void ares_pd_hw_off(const struct ares_pd_desc *pd)
 	if (!ares_pd_hw_is_on(pd))
 		return;
 
+	if (pd->domain_id == MT6893_POWER_DOMAIN_MDP)
+		ares_mm_iommu_hw_suspend(1);
+
 	writel((SPM_PROJECT_CODE << 16) | BIT(0), g_pwr.spm + SPM_POWERON_CONFIG_EN);
 
 	/* Enable bus protection in forward order */
@@ -769,6 +772,13 @@ void ares_mm_mdpsys_cg_disable(u32 cg0_mask, u32 cg1_mask, u32 cg2_mask)
 		writel_relaxed(cg2_mask, g_pwr.mdpsys + MDPSYS_CG2_SET);
 }
 EXPORT_SYMBOL_GPL(ares_mm_mdpsys_cg_disable);
+
+void ares_mm_ensure_disp_iommu_clk(void)
+{
+	if (g_pwr.mmsys)
+		writel_relaxed(MMSYS_CG1_SMI_IOMMU_MASK, g_pwr.mmsys + MMSYS_CG1_CLR);
+}
+EXPORT_SYMBOL_GPL(ares_mm_ensure_disp_iommu_clk);
 
 void ares_mm_gce_clk_enable(bool enable)
 {

@@ -4,6 +4,8 @@ ccflags-y += -I$(src) -I$(src)/compat
 obj-m += ares_isp_mm.o
 ares_isp_mm-y := ares_mm_power.o ares_mm_iommu.o ares_mm_ion.o
 
+obj-m += ares_apusys.o
+
 obj-m += ares_mdp_cmdq.o
 ares_mdp_cmdq-y := ares_gce.o ares_mdp.o
 

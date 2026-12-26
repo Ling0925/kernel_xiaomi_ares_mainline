@@ -39,6 +39,7 @@ void ares_mm_ipesys_cg_disable(u32 mask);
 void ares_mm_mdpsys_cg_enable(u32 cg0_mask, u32 cg1_mask, u32 cg2_mask);
 void ares_mm_mdpsys_cg_disable(u32 cg0_mask, u32 cg1_mask, u32 cg2_mask);
 void ares_mm_gce_clk_enable(bool enable);
+void ares_mm_ensure_disp_iommu_clk(void);
 int ares_mm_set_cam_clk_rate(u32 khz);
 u32 ares_mm_get_cam_clk_rate(void);
 
@@ -64,6 +65,7 @@ void ares_mm_power_exit(void);
 int ares_mm_iommu_init(void);
 void ares_mm_iommu_exit(void);
 void ares_mm_iommu_hw_restore(int m4u_id);
+void ares_mm_iommu_hw_suspend(int m4u_id);
 int ares_mm_iommu_map_sgt(struct sg_table *sgt, size_t size,
 			  u64 reserve_start, u64 reserve_end,
 			  u64 *out_iova);
