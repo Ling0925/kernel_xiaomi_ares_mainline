@@ -17,6 +17,7 @@
 #include <linux/device.h>
 #include <linux/cdev.h>
 #include <linux/platform_device.h>
+#include <linux/of_device.h>
 #include <linux/interrupt.h>
 /* #include <asm/io.h> */
 /* #include <asm/tcm.h> */
@@ -299,7 +300,7 @@ struct WPE_device {
 	int irq;
 };
 
-static struct WPE_device *WPE_devs;
+static struct WPE_device WPE_devs[2];
 static int nr_WPE_devs;
 
 /* Get HW modules' base address from device nodes */
@@ -5021,18 +5022,19 @@ static signed int WPE_probe(struct platform_device *pDev)
 		return -ENXIO;
 	}
 
-	nr_WPE_devs += 1;
-	_wpe_dev = krealloc(WPE_devs,
-		sizeof(struct WPE_device) * nr_WPE_devs, GFP_KERNEL);
+	{
+		unsigned int dev_idx =
+			(unsigned int)(uintptr_t)of_device_get_match_data(&pDev->dev);
 
-	if (!_wpe_dev) {
-		LOG_ERR("[ERROR] Unable to allocate WPE_devs\n");
-		return -ENOMEM;
+		if (dev_idx >= 2) {
+			LOG_ERR("[ERROR] invalid WPE match idx %u\n", dev_idx);
+			return -EINVAL;
+		}
+		nr_WPE_devs += 1;
+		WPE_dev = &WPE_devs[dev_idx];
+		WPE_dev->dev = &pDev->dev;
+		(void)_wpe_dev;
 	}
-	WPE_devs = _wpe_dev;
-
-	WPE_dev = &(WPE_devs[nr_WPE_devs - 1]);
-	WPE_dev->dev = &pDev->dev;
 
 	/* iomap registers */
 	WPE_dev->regs = of_iomap(pDev->dev.of_node, 0);
@@ -5226,61 +5228,34 @@ EXIT:
  ***********************************************************************/
 static void WPE_remove(struct platform_device *pDev)
 {
-	/*struct resource *pRes; */
-	signed int IrqNum;
 	int i;
-	/*  */
+	unsigned int dev_idx =
+		(unsigned int)(uintptr_t)of_device_get_match_data(&pDev->dev);
+
 	LOG_DBG("- E.");
-	/* unregister char driver. */
+	if (dev_idx < 2 && WPE_devs[dev_idx].regs) {
+		iounmap(WPE_devs[dev_idx].regs);
+		WPE_devs[dev_idx].regs = NULL;
+		WPE_devs[dev_idx].dev = NULL;
+	}
+	if (nr_WPE_devs > 0)
+		nr_WPE_devs--;
+	if (nr_WPE_devs > 0)
+		return;
+
 	WPE_UnregCharDev();
 
-	/* Release IRQ */
-	disable_irq(WPEInfo.IrqNum);
-	IrqNum = platform_get_irq(pDev, 0);
-	free_irq(IrqNum, NULL);
-
-	/* kill tasklet */
-	for (i = 0; i < WPE_IRQ_TYPE_AMOUNT; i++)
-		tasklet_kill(WPE_tasklet[i].pWPE_tkt);
-#if 0
-	/* free all registered irq(child nodes) */
-	WPE_UnRegister_AllregIrq();
-	/* free father nodes of irq user list */
-	struct my_list_head *head;
-	struct my_list_head *father;
-
-	head = ((struct my_list_head *)(&SupIrqUserListHead.list));
-	while (1) {
-		father = head;
-		if (father->nextirq != father) {
-			father = father->nextirq;
-			REG_IRQ_NODE *accessNode;
-
-			typeof(((REG_IRQ_NODE *) 0)->list) * __mptr = (father);
-			accessNode =
-			    ((REG_IRQ_NODE *)
-			    ((char *)__mptr - offsetof(REG_IRQ_NODE, list)));
-
-			LOG_INF("free father,reg_T(%d)\n", accessNode->reg_T);
-			if (father->nextirq != father) {
-				head->nextirq = father->nextirq;
-				father->nextirq = father;
-			} else {	/* last father node */
-				head->nextirq = head;
-				LOG_INF("break\n");
-				break;
-			}
-			kfree(accessNode);
-		}
+	for (i = 0; i < WPE_IRQ_TYPE_AMOUNT; i++) {
+		if (WPE_tasklet[i].pWPE_tkt)
+			tasklet_kill(WPE_tasklet[i].pWPE_tkt);
 	}
-#endif
-	/*  */
-	device_destroy(pWPEClass, WPEDevNo);
-	/*  */
-	class_destroy(pWPEClass);
-	pWPEClass = NULL;
-	/*  */
+
+	if (pWPEClass) {
+		device_destroy(pWPEClass, WPEDevNo);
+		class_destroy(pWPEClass);
+		pWPEClass = NULL;
 	}
+}
 
 /***********************************************************************
  *
@@ -5375,9 +5350,9 @@ int WPE_pm_restore_noirq(struct device *device)
  *  "WPE_DEV_NODE_ENUM" in camera_WPE.h
  */
 static const struct of_device_id WPE_of_ids[] = {
-	{.compatible = "mediatek,wpe_a",},
+	{ .compatible = "mediatek,wpe_a", .data = (void *)(uintptr_t)WPE_DEV_NODE_IDX },
 #if (MTK_WPE_COUNT == 2)
-	{.compatible = "mediatek,wpe_b",},
+	{ .compatible = "mediatek,wpe_b", .data = (void *)(uintptr_t)WPE_B_DEV_NODE_IDX },
 #endif
 	{}
 };

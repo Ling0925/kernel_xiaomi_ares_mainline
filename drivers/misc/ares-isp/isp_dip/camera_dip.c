@@ -26,6 +26,7 @@
 #include <linux/device.h>
 #include <linux/cdev.h>
 #include <linux/platform_device.h>
+#include <linux/of_device.h>
 #include <linux/interrupt.h>
 #include <linux/proc_fs.h> /* proc file use */
 #include <linux/slab.h>
@@ -235,13 +236,13 @@ const struct ISR_TABLE DIP_IRQ_CB_TBL[DIP_IRQ_TYPE_AMOUNT] = {
  *  "DIP_DEV_NODE_ENUM" in camera_dip.h
  */
 static const struct of_device_id dip_of_ids[] = {
-	{ .compatible = "mediatek,imgsys", },
-	{ .compatible = "mediatek,dip1", },
-	{ .compatible = "mediatek,mssdl", },
-	{ .compatible = "mediatek,msfdl", },
-	{ .compatible = "mediatek,imgsys2", },
+	{ .compatible = "mediatek,imgsys",  .data = (void *)(uintptr_t)DIP_IMGSYS_CONFIG_IDX },
+	{ .compatible = "mediatek,dip1",    .data = (void *)(uintptr_t)DIP_DIP_A_IDX },
+	{ .compatible = "mediatek,mssdl",   .data = (void *)(uintptr_t)DIP_MSS_IDX },
+	{ .compatible = "mediatek,msfdl",   .data = (void *)(uintptr_t)DIP_MSF_IDX },
+	{ .compatible = "mediatek,imgsys2", .data = (void *)(uintptr_t)DIP_IMGSYS2_CONFIG_IDX },
 #ifdef DIP_COUNT_IS_2
-	{ .compatible = "mediatek,dip2", },
+	{ .compatible = "mediatek,dip2",    .data = (void *)(uintptr_t)DIP_DIP_B_IDX },
 #endif
 	{}
 };
@@ -450,7 +451,7 @@ struct dip_device {
 	int irq;
 };
 
-static struct dip_device *dip_devs;
+static struct dip_device dip_devs[DIP_DEV_NODE_NUM];
 static int nr_dip_devs;
 #endif
 
@@ -3419,6 +3420,7 @@ static signed int DIP_DumpDIPReg(void)
 		g_pPhyMFBBuffer, g_pPhyMSSBuffer);
 	cmdq_util_err("g_bIonBuf:(0x%x)", g_bIonBufferAllocated);
 
+	if (DIP_IMGSYS_CONFIG_BASE) {
 	cmdq_util_err("imgsys: 0x%x(0x%x)-0x%x(0x%x)",
 		(DIP_IMGSYS_BASE_HW),
 		DIP_RD32(DIP_IMGSYS_CONFIG_BASE),
@@ -3449,7 +3451,9 @@ static signed int DIP_DumpDIPReg(void)
 		DIP_RD32(DIP_IMGSYS_CONFIG_BASE + 0x234),
 		(DIP_IMGSYS_BASE_HW + 0x238),
 		DIP_RD32(DIP_IMGSYS_CONFIG_BASE + 0x238));
+	}
 
+	if (DIP_IMGSYS2_CONFIG_BASE) {
 	cmdq_util_err("imgsys2: 0x%x(0x%x)-0x%x(0x%x)",
 		(DIP_IMGSYS2_BASE_HW),
 		DIP_RD32(DIP_IMGSYS2_CONFIG_BASE),
@@ -3480,9 +3484,11 @@ static signed int DIP_DumpDIPReg(void)
 		DIP_RD32(DIP_IMGSYS2_CONFIG_BASE + 0x234),
 		(DIP_IMGSYS2_BASE_HW + 0x238),
 		DIP_RD32(DIP_IMGSYS2_CONFIG_BASE + 0x238));
+	}
 
 	DIP_Dump_IMGSYS_DIP_Reg();
 
+	if (MSS_BASE) {
 	cmdq_util_err("MSS Config Info");
 	cmdq_util_err("MSSTOP_DBG: 0x%x(0x%x)-0x%x(0x%x)",
 		(MSS_BASE_HW + 0x438), DIP_RD32(MSS_BASE + 0x438),
@@ -3761,7 +3767,9 @@ static signed int DIP_DumpDIPReg(void)
 	}
 
 	cmdq_util_err("MSS Config Info End");
+	}
 
+	if (MSF_BASE) {
 	cmdq_util_err("MSF Config Info");
 	for (i = 0; i < 32 ; i++) {
 		mfbcmd = i << 24;
@@ -3816,6 +3824,7 @@ static signed int DIP_DumpDIPReg(void)
 
 
 	cmdq_util_err("MSF Config Info End\n");
+	}
 
 #ifdef AEE_DUMP_REDUCE_MEMORY
 	if (g_bDumpPhyDIPBuf == MFALSE) {
@@ -6401,12 +6410,13 @@ static inline void DIP_Load_InitialSettings(void)
 	LOG_DBG("- E.\n");
 
 	for (i = 0 ; i < DIP_INIT_ARRAY_COUNT ; i++) {
-		//ofset = DIP_A_BASE + DIP_INIT_ARY[i].ofset;
-		DIP_WR32(DIP_A_BASE + DIP_INIT_ARY[i].ofset,
-				DIP_INIT_ARY[i].val);
+		if (DIP_A_BASE)
+			DIP_WR32(DIP_A_BASE + DIP_INIT_ARY[i].ofset,
+				 DIP_INIT_ARY[i].val);
 #if (MTK_DIP_COUNT == 2)
-		DIP_WR32(DIP_B_BASE + DIP_INIT_ARY[i].ofset,
-				DIP_INIT_ARY[i].val);
+		if (DIP_B_BASE)
+			DIP_WR32(DIP_B_BASE + DIP_INIT_ARY[i].ofset,
+				 DIP_INIT_ARY[i].val);
 #endif
 	}
 
@@ -6968,29 +6978,20 @@ static signed int DIP_probe(struct platform_device *pDev)
 		return -ENXIO;
 	}
 
-	nr_dip_devs += 1;
-#if 1
-	_dipdev = krealloc(dip_devs,
-		sizeof(struct dip_device) * nr_dip_devs,
-		GFP_KERNEL);
-	if (!_dipdev) {
-		LOG_INF("Unable to allocate dip_devs\n");
-		return -ENOMEM;
-	}
-	dip_devs = _dipdev;
+	{
+		unsigned int dev_idx =
+			(unsigned int)(uintptr_t)of_device_get_match_data(&pDev->dev);
 
-#else
-	/* WARNING: Reusing the krealloc arg is almost always a bug */
-	dip_devs = KREALLOC(dip_devs,
-		sizeof(struct dip_device) * nr_dip_devs, GFP_KERNEL);
-	if (!dip_devs) {
-		LOG_INF("Unable to allocate dip_devs\n");
-		return -ENOMEM;
+		if (dev_idx >= DIP_DEV_NODE_NUM) {
+			LOG_ERR("invalid DIP match idx %u for %s\n",
+				dev_idx, pDev->dev.of_node->name);
+			return -EINVAL;
+		}
+		nr_dip_devs += 1;
+		dip_dev = &dip_devs[dev_idx];
+		dip_dev->dev = &pDev->dev;
+		(void)_dipdev;
 	}
-#endif
-
-	dip_dev = &(dip_devs[nr_dip_devs - 1]);
-	dip_dev->dev = &pDev->dev;
 
 	/* iomap registers */
 	dip_dev->regs = of_iomap(pDev->dev.of_node, 0);
@@ -7118,10 +7119,7 @@ static signed int DIP_probe(struct platform_device *pDev)
 		spin_lock_init(&(SpinLockRegScen));
 		spin_lock_init(&(SpinLock_UserKey));
 
-#ifdef EP_NO_CLKMGR
-
-
-#else
+#if 0 /* CCF replaced by ares_isp_mm */
 		/*CCF: Grab clock pointer (struct clk*) */
 		dip_clk.DIP_IMG_LARB9 =
 			devm_clk_get(&pDev->dev, "DIP_CG_IMG_LARB9");
@@ -7229,61 +7227,36 @@ EXIT:
  **************************************************************/
 static void DIP_remove(struct platform_device *pDev)
 {
-	/*    struct resource *pRes;*/
-	signed int IrqNum;
 	int i;
-	/*  */
+	unsigned int dev_idx =
+		(unsigned int)(uintptr_t)of_device_get_match_data(&pDev->dev);
+
 	LOG_DBG("- E.");
-	/* unregister char driver. */
+	if (dev_idx < DIP_DEV_NODE_NUM && dip_devs[dev_idx].regs) {
+		iounmap(dip_devs[dev_idx].regs);
+		dip_devs[dev_idx].regs = NULL;
+		dip_devs[dev_idx].dev = NULL;
+	}
+	if (nr_dip_devs > 0)
+		nr_dip_devs--;
+	if (nr_dip_devs > 0)
+		return;
+
+	/* unregister char driver once when last DIP node detaches */
 	DIP_UnregCharDev();
 
-	/* Release IRQ */
-	disable_irq(IspInfo.IrqNum);
-	IrqNum = platform_get_irq(pDev, 0);
-	free_irq(IrqNum, NULL);
-
 	/* kill tasklet */
-	for (i = 0; i < DIP_IRQ_TYPE_AMOUNT; i++)
-		tasklet_kill(dip_tasklet[i].pIsp_tkt);
-
-#if 0
-	/* free all registered irq(child nodes) */
-	DIP_UnRegister_AllregIrq();
-	/* free father nodes of irq user list */
-	struct my_list_head *head;
-	struct my_list_head *father;
-
-	head = ((struct my_list_head *)(&SupIrqUserListHead.list));
-	while (1) {
-		father = head;
-		if (father->nextirq != father) {
-			father = father->nextirq;
-			REG_IRQ_NODE *accessNode;
-
-			typeof(((REG_IRQ_NODE *)0)->list) * __mptr = (father);
-			accessNode = ((REG_IRQ_NODE *)((char *)__mptr -
-				offsetof(REG_IRQ_NODE, list)));
-			LOG_INF("free father,reg_T(%d)\n", accessNode->reg_T);
-			if (father->nextirq != father) {
-				head->nextirq = father->nextirq;
-				father->nextirq = father;
-			} else {
-				/* last father node */
-				head->nextirq = head;
-				LOG_INF("break\n");
-				break;
-			}
-			kfree(accessNode);
-		}
+	for (i = 0; i < DIP_IRQ_TYPE_AMOUNT; i++) {
+		if (dip_tasklet[i].pIsp_tkt)
+			tasklet_kill(dip_tasklet[i].pIsp_tkt);
 	}
-#endif
-	/*  */
-	device_destroy(pIspClass, IspDevNo);
-	/*  */
-	class_destroy(pIspClass);
-	pIspClass = NULL;
-	/*  */
+
+	if (pIspClass) {
+		device_destroy(pIspClass, IspDevNo);
+		class_destroy(pIspClass);
+		pIspClass = NULL;
 	}
+}
 
 static signed int DIP_suspend(
 	struct platform_device *pDev,
