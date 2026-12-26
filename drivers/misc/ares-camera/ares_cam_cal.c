@@ -29,7 +29,7 @@
 
 #define MAX_EEPROM_NUMBER	5
 #define MAX_EEPROM_SIZE_16K	0x4000
-#define EEPROM_CHUNK_SIZE	8
+#define EEPROM_CHUNK_SIZE	64
 
 struct ares_cal_sensor_entry {
 	u32 sensor_id;

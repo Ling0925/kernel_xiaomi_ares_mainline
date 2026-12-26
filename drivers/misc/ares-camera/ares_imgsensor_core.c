@@ -17,6 +17,7 @@
 #include <linux/device.h>
 #include <linux/fs.h>
 #include <linux/kernel.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
@@ -79,24 +80,31 @@ static void sensor_op_unlock(void)
 
 static int sensor_hw_open(struct ares_sensor_inst *s)
 {
+	ktime_t t0, t1, t2;
 	int ret;
 
 	if (!s || !s->func || !s->func->SensorOpen || !s->list_entry)
 		return -ENODEV;
 
+	t0 = ktime_get();
 	ret = ares_imgsensor_hw_power(&g_imgsensor.hw, s->idx,
 				      s->list_entry->name, ARES_PWR_ON);
 	if (ret)
 		return ret;
+	t1 = ktime_get();
 
 	sensor_op_lock(s);
 	ret = s->func->SensorOpen();
+	t2 = ktime_get();
 	if (ret != ERROR_NONE) {
 		ares_imgsensor_hw_dump(&g_imgsensor.hw);
 		ares_imgsensor_hw_power(&g_imgsensor.hw, s->idx,
 					s->list_entry->name, ARES_PWR_OFF);
 	} else {
 		s->is_open = true;
+		pr_info("ares-imgsensor: cam%d (%s) open ok (pwr=%lldms init=%lldms)\n",
+			s->idx, s->list_entry->name,
+			ktime_ms_delta(t1, t0), ktime_ms_delta(t2, t1));
 	}
 	sensor_op_unlock();
 	return ret;
@@ -104,19 +112,26 @@ static int sensor_hw_open(struct ares_sensor_inst *s)
 
 static int sensor_hw_close(struct ares_sensor_inst *s)
 {
+	ktime_t t0, t1, t2;
 	int ret = ERROR_NONE;
 
 	if (!s || !s->func || !s->list_entry)
 		return 0;
 
+	t0 = ktime_get();
 	sensor_op_lock(s);
 	if (s->func->SensorClose)
 		ret = s->func->SensorClose();
 	s->is_open = false;
 	sensor_op_unlock();
+	t1 = ktime_get();
 
 	ares_imgsensor_hw_power(&g_imgsensor.hw, s->idx,
 				s->list_entry->name, ARES_PWR_OFF);
+	t2 = ktime_get();
+	pr_info("ares-imgsensor: cam%d (%s) close ok (close=%lldms pwr_off=%lldms)\n",
+		s->idx, s->list_entry->name,
+		ktime_ms_delta(t1, t0), ktime_ms_delta(t2, t1));
 	return ret;
 }
 

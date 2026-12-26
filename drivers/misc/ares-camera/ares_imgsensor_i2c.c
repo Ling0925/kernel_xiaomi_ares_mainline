@@ -22,7 +22,8 @@
 
 #include "ares_imgsensor.h"
 
-#define IMGSENSOR_I2C_MAX_CHUNK	8
+#define IMGSENSOR_I2C_MAX_BURST_DATA	128
+#define IMGSENSOR_I2C_MAX_READ_CHUNK	64
 
 static struct i2c_client *g_sensor_clients[ARES_SENSOR_COUNT];
 static struct ares_imgsensor_i2c_cfg *g_active_i2c_cfg;
@@ -60,9 +61,9 @@ static int sensor_i2c_read(struct ares_imgsensor_i2c_cfg *cfg,
 
 	/*
 	 * Chunk large 16-bit-addressed reads (e.g. OV64B40 PDC/XTALK EEPROM
-	 * tables) into <=8-byte WRRD transfers (num=2, auto_restart=0).
+	 * tables) into <=64-byte WRRD APDMA transfers (num=2, auto_restart=0).
 	 */
-	if (tx_len == 2 && rx_len > IMGSENSOR_I2C_MAX_CHUNK) {
+	if (tx_len == 2 && rx_len > IMGSENSOR_I2C_MAX_READ_CHUNK) {
 		u16 base_reg = ((u16)tx[0] << 8) | tx[1];
 		u16 pos = 0;
 
@@ -70,7 +71,7 @@ static int sensor_i2c_read(struct ares_imgsensor_i2c_cfg *cfg,
 		while (pos < rx_len) {
 			u16 reg = (u16)(base_reg + pos);
 			u16 chunk = min_t(u16, rx_len - pos,
-					  IMGSENSOR_I2C_MAX_CHUNK);
+					  IMGSENSOR_I2C_MAX_READ_CHUNK);
 			u8 cmd[2] = { (u8)(reg >> 8), (u8)(reg & 0xff) };
 
 			msgs[0].addr = id8 >> 1;
@@ -120,12 +121,19 @@ static int sensor_i2c_read(struct ares_imgsensor_i2c_cfg *cfg,
 	return 0;
 }
 
+static inline bool ares_reg_burst_safe(u16 reg)
+{
+	/* Never coalesce system control/reset/streaming (<0x0200) or OV group-hold */
+	return reg >= 0x0200 && reg != 0x3208;
+}
+
 static int sensor_i2c_write(struct ares_imgsensor_i2c_cfg *cfg,
 			    u8 *data, u32 total_len, u16 per_cycle, u16 id8)
 {
 	struct i2c_client *client;
 	u8 *ptr = data;
 	u8 *end = data + total_len;
+	u8 burst_buf[2 + IMGSENSOR_I2C_MAX_BURST_DATA];
 	int ret = 0;
 
 	if (!cfg || !cfg->client || !cfg->client->adapter || per_cycle == 0)
@@ -136,63 +144,110 @@ static int sensor_i2c_write(struct ares_imgsensor_i2c_cfg *cfg,
 	/*
 	 * Multi-channel MT6893 I2C controllers (mediatek,mt6893-i2c9 on
 	 * i2c2/i2c4/i2c8) time out on multi-message auto_restart writes
-	 * (num > 1). Issue each register write as a single-message (num == 1)
-	 * <=8-byte transfer.
+	 * (num > 1), but handle single-message (num == 1) APDMA bursts cleanly.
+	 * Coalesce consecutive ascending 16-bit-address register writes
+	 * (per_cycle == 3) into single-message sequential I2C burst transfers
+	 * (cuts ov64b40 init+PDC+XTALK+preview from ~3,001 to ~403 transfers).
 	 */
 	mutex_lock(&cfg->lock);
 	while (ptr < end) {
-		u16 len = min_t(u32, (u32)(end - ptr), per_cycle);
+		if (per_cycle == 3 && (end - ptr) >= 6) {
+			u16 start_reg = ((u16)ptr[0] << 8) | ptr[1];
 
-		if (len <= IMGSENSOR_I2C_MAX_CHUNK) {
-			struct i2c_msg msg = {
-				.addr = id8 >> 1,
-				.flags = 0,
-				.len = len,
-				.buf = ptr,
-			};
+			if (ares_reg_burst_safe(start_reg)) {
+				u16 count = 1;
+				u8 *scan = ptr + 3;
 
-			ret = i2c_transfer(client->adapter, &msg, 1);
-			if (ret != 1) {
-				if (!cfg->filter_msg)
-					pr_err_ratelimited("ares-imgsensor: I2C write fail addr=0x%02x len=%u ret=%d\n",
-							   id8 >> 1, len, ret);
-				mutex_unlock(&cfg->lock);
-				return -1;
+				burst_buf[0] = ptr[0];
+				burst_buf[1] = ptr[1];
+				burst_buf[2] = ptr[2];
+
+				while (scan + 3 <= end &&
+				       count < IMGSENSOR_I2C_MAX_BURST_DATA) {
+					u16 next_reg = ((u16)scan[0] << 8) | scan[1];
+
+					if (next_reg != (u16)(start_reg + count) ||
+					    !ares_reg_burst_safe(next_reg))
+						break;
+					burst_buf[2 + count] = scan[2];
+					count++;
+					scan += 3;
+				}
+
+				if (count > 1) {
+					struct i2c_msg msg = {
+						.addr = id8 >> 1,
+						.flags = 0,
+						.len = 2 + count,
+						.buf = burst_buf,
+					};
+
+					ret = i2c_transfer(client->adapter, &msg, 1);
+					if (ret != 1) {
+						if (!cfg->filter_msg)
+							pr_err_ratelimited("ares-imgsensor: I2C coalesced write fail addr=0x%02x reg=0x%04x cnt=%u ret=%d\n",
+									   id8 >> 1, start_reg, count, ret);
+						mutex_unlock(&cfg->lock);
+						return -1;
+					}
+					ptr += (u32)count * 3;
+					continue;
+				}
 			}
-		} else {
-			/* Contiguous 16-bit-addr burst > 8 bytes: split into <=8-byte chunks */
-			u16 base_reg = ((u16)ptr[0] << 8) | ptr[1];
-			u16 payload_len = len - 2;
-			u16 pos = 0;
+		}
 
-			while (pos < payload_len) {
-				u16 reg = (u16)(base_reg + pos);
-				u16 chunk = min_t(u16, payload_len - pos,
-						  IMGSENSOR_I2C_MAX_CHUNK - 2);
-				u8 buf[IMGSENSOR_I2C_MAX_CHUNK];
+		{
+			u16 len = min_t(u32, (u32)(end - ptr), per_cycle);
+
+			if (len <= 2 + IMGSENSOR_I2C_MAX_BURST_DATA) {
 				struct i2c_msg msg = {
 					.addr = id8 >> 1,
 					.flags = 0,
-					.len = 2 + chunk,
-					.buf = buf,
+					.len = len,
+					.buf = ptr,
 				};
-
-				buf[0] = (u8)(reg >> 8);
-				buf[1] = (u8)(reg & 0xff);
-				memcpy(buf + 2, ptr + 2 + pos, chunk);
 
 				ret = i2c_transfer(client->adapter, &msg, 1);
 				if (ret != 1) {
 					if (!cfg->filter_msg)
-						pr_err_ratelimited("ares-imgsensor: I2C burst write fail addr=0x%02x reg=0x%04x ret=%d\n",
-								   id8 >> 1, reg, ret);
+						pr_err_ratelimited("ares-imgsensor: I2C write fail addr=0x%02x len=%u ret=%d\n",
+								   id8 >> 1, len, ret);
 					mutex_unlock(&cfg->lock);
 					return -1;
 				}
-				pos += chunk;
+			} else {
+				u16 base_reg = ((u16)ptr[0] << 8) | ptr[1];
+				u16 payload_len = len - 2;
+				u16 pos = 0;
+
+				while (pos < payload_len) {
+					u16 reg = (u16)(base_reg + pos);
+					u16 chunk = min_t(u16, payload_len - pos,
+							  IMGSENSOR_I2C_MAX_BURST_DATA);
+					struct i2c_msg msg = {
+						.addr = id8 >> 1,
+						.flags = 0,
+						.len = 2 + chunk,
+						.buf = burst_buf,
+					};
+
+					burst_buf[0] = (u8)(reg >> 8);
+					burst_buf[1] = (u8)(reg & 0xff);
+					memcpy(burst_buf + 2, ptr + 2 + pos, chunk);
+
+					ret = i2c_transfer(client->adapter, &msg, 1);
+					if (ret != 1) {
+						if (!cfg->filter_msg)
+							pr_err_ratelimited("ares-imgsensor: I2C burst write fail addr=0x%02x reg=0x%04x ret=%d\n",
+									   id8 >> 1, reg, ret);
+						mutex_unlock(&cfg->lock);
+						return -1;
+					}
+					pos += chunk;
+				}
 			}
+			ptr += len;
 		}
-		ptr += len;
 	}
 	mutex_unlock(&cfg->lock);
 	return 0;

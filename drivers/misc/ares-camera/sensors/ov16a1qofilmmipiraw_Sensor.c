@@ -485,7 +485,7 @@ static void night_mode(kal_bool enable)
 
 static kal_uint32 streaming_control(kal_bool enable)
 {
-	printk("streaming_enable(0=Sw Standby,1=streaming): %d\n", enable);
+	LOG_INF("streaming_enable(0=Sw Standby,1=streaming): %d\n", enable);
 
 	if (enable) {
 		mdelay(5);
@@ -560,7 +560,7 @@ static void sensor_init(void)
 
 static void preview_setting(void)
 {
-	printk("loading preview_setting\n");
+	LOG_INF("loading preview_setting\n");
 
 	table_write_cmos_sensor(ov16a1qofilm_preview_setting,
 		sizeof(ov16a1qofilm_preview_setting) / sizeof(kal_uint16));
@@ -568,7 +568,7 @@ static void preview_setting(void)
 
 static void capture_setting(kal_uint16 currefps)
 {
-	printk("loading capture_setting\n");
+	LOG_INF("loading capture_setting\n");
 
 	table_write_cmos_sensor(ov16a1qofilm_capture_setting,
 		sizeof(ov16a1qofilm_capture_setting) / sizeof(kal_uint16));
@@ -903,7 +903,7 @@ static kal_uint32 custom1(
 	MSDK_SENSOR_EXPOSURE_WINDOW_STRUCT * image_window,
 	MSDK_SENSOR_CONFIG_STRUCT *sensor_config_data)
 {
-	printk("loading custom1_setting\n");
+	LOG_INF("loading custom1_setting\n");
 
 	spin_lock(&imgsensor_drv_lock);
 	imgsensor.sensor_mode = IMGSENSOR_MODE_CUSTOM1;
@@ -926,7 +926,7 @@ static kal_uint32 custom2(
 	MSDK_SENSOR_EXPOSURE_WINDOW_STRUCT * image_window,
 	MSDK_SENSOR_CONFIG_STRUCT *sensor_config_data)
 {
-	printk("loading custom2_setting\n");
+	LOG_INF("loading custom2_setting\n");
 
 	spin_lock(&imgsensor_drv_lock);
 	imgsensor.sensor_mode = IMGSENSOR_MODE_CUSTOM2;
