@@ -30,6 +30,7 @@
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/of_address.h>
+#include <linux/of_device.h>
 #include <linux/of_irq.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
@@ -257,60 +258,24 @@ const struct ISR_TABLE IRQ_CB_TBL[ISP_IRQ_TYPE_AMOUNT] = {
  *  "ISP_DEV_NODE_ENUM" in camera_isp.h
  */
 static const struct of_device_id isp_of_ids[] = {
-	{
-		.compatible = "mediatek,camsys",
-	},
-	{
-		.compatible = "mediatek,camsys_rawa",
-	},
-	{
-		.compatible = "mediatek,camsys_rawb",
-	},
-	{
-		.compatible = "mediatek,camsys_rawc",
-	},
-	{
-		.compatible = "mediatek,cam1_inner",
-	},
-	{
-		.compatible = "mediatek,cam2_inner",
-	},
-	{
-		.compatible = "mediatek,cam3_inner",
-	},
-	{
-		.compatible = "mediatek,cam1",
-	},
-	{
-		.compatible = "mediatek,cam2",
-	},
-	{
-		.compatible = "mediatek,cam3",
-	},
-	{
-		.compatible = "mediatek,camsv1",
-	},
-	{
-		.compatible = "mediatek,camsv2",
-	},
-	{
-		.compatible = "mediatek,camsv3",
-	},
-	{
-		.compatible = "mediatek,camsv4",
-	},
-	{
-		.compatible = "mediatek,camsv5",
-	},
-	{
-		.compatible = "mediatek,camsv6",
-	},
-	{
-		.compatible = "mediatek,camsv7",
-	},
-	{
-		.compatible = "mediatek,camsv8",
-	},
+	{ .compatible = "mediatek,camsys",      .data = (void *)(uintptr_t)ISP_CAMSYS_CONFIG_IDX },
+	{ .compatible = "mediatek,camsys_rawa", .data = (void *)(uintptr_t)ISP_CAMSYS_RAWA_CONFIG_IDX },
+	{ .compatible = "mediatek,camsys_rawb", .data = (void *)(uintptr_t)ISP_CAMSYS_RAWB_CONFIG_IDX },
+	{ .compatible = "mediatek,camsys_rawc", .data = (void *)(uintptr_t)ISP_CAMSYS_RAWC_CONFIG_IDX },
+	{ .compatible = "mediatek,cam1_inner",  .data = (void *)(uintptr_t)ISP_CAM_A_INNER_IDX },
+	{ .compatible = "mediatek,cam2_inner",  .data = (void *)(uintptr_t)ISP_CAM_B_INNER_IDX },
+	{ .compatible = "mediatek,cam3_inner",  .data = (void *)(uintptr_t)ISP_CAM_C_INNER_IDX },
+	{ .compatible = "mediatek,cam1",        .data = (void *)(uintptr_t)ISP_CAM_A_IDX },
+	{ .compatible = "mediatek,cam2",        .data = (void *)(uintptr_t)ISP_CAM_B_IDX },
+	{ .compatible = "mediatek,cam3",        .data = (void *)(uintptr_t)ISP_CAM_C_IDX },
+	{ .compatible = "mediatek,camsv1",      .data = (void *)(uintptr_t)ISP_CAMSV0_IDX },
+	{ .compatible = "mediatek,camsv2",      .data = (void *)(uintptr_t)ISP_CAMSV1_IDX },
+	{ .compatible = "mediatek,camsv3",      .data = (void *)(uintptr_t)ISP_CAMSV2_IDX },
+	{ .compatible = "mediatek,camsv4",      .data = (void *)(uintptr_t)ISP_CAMSV3_IDX },
+	{ .compatible = "mediatek,camsv5",      .data = (void *)(uintptr_t)ISP_CAMSV4_IDX },
+	{ .compatible = "mediatek,camsv6",      .data = (void *)(uintptr_t)ISP_CAMSV5_IDX },
+	{ .compatible = "mediatek,camsv7",      .data = (void *)(uintptr_t)ISP_CAMSV6_IDX },
+	{ .compatible = "mediatek,camsv8",      .data = (void *)(uintptr_t)ISP_CAMSV7_IDX },
 	{} };
 
 #endif
@@ -394,7 +359,7 @@ struct isp_sec_dapc_reg {
 	unsigned int CAM_REG_CTL_SEL2[ISP_DEV_NODE_NUM];
 };
 
-static struct isp_device *isp_devs;
+static struct isp_device isp_devs[ISP_DEV_NODE_NUM];
 static int nr_isp_devs;
 static unsigned int m_CurrentPPB;
 static struct isp_sec_dapc_reg lock_reg;
@@ -2330,6 +2295,8 @@ static void ISP_ConfigDMAControl(void)
 	enum ISP_DEV_NODE_ENUM module = ISP_CAM_A_IDX;
 
 	for (; module < ISP_CAMSV0_IDX; module++) {
+		if (!isp_devs[module].regs)
+			continue;
 		/* WDMA */
 		ISP_WR32(CAM_REG_IMGO_CON(module), 0x80000800);//IMGO 2048
 		ISP_WR32(CAM_REG_IMGO_CON2(module), 0x04000300);//1/2~3/8
@@ -6714,23 +6681,25 @@ static int ISP_probe(struct platform_device *pDev)
 		return -ENXIO;
 	}
 
-	nr_isp_devs += 1;
-	atomic_inc(&G_u4DevNodeCt);
+	{
+		unsigned int dev_idx =
+			(unsigned int)(uintptr_t)of_device_get_match_data(&pDev->dev);
 
-	_ispdev = krealloc(isp_devs, sizeof(struct isp_device) * nr_isp_devs,
-			   GFP_KERNEL);
-
-	if (!_ispdev) {
-		dev_err(&pDev->dev, "Unable to allocate isp_devs\n");
-		return -ENOMEM;
+		if (dev_idx >= ISP_DEV_NODE_NUM) {
+			dev_err(&pDev->dev, "invalid ISP match idx %u for %s\n",
+				dev_idx, pDev->dev.of_node->name);
+			return -EINVAL;
+		}
+		nr_isp_devs += 1;
+		atomic_inc(&G_u4DevNodeCt);
+		isp_dev = &isp_devs[dev_idx];
+		isp_dev->dev = &pDev->dev;
+		(void)_ispdev;
 	}
-	isp_devs = _ispdev;
-
-	isp_dev = &(isp_devs[nr_isp_devs - 1]);
-	isp_dev->dev = &pDev->dev;
 
 	/* iomap registers */
-	isp_dev->regs = of_iomap(pDev->dev.of_node, 0);
+	if (!isp_dev->regs)
+		isp_dev->regs = of_iomap(pDev->dev.of_node, 0);
 	if (!isp_dev->regs) {
 
 		dev_err(&pDev->dev,
@@ -7210,23 +7179,34 @@ EXIT:
  ******************************************************************************/
 static void ISP_remove(struct platform_device *pDev)
 {
-	/*    struct resource *pRes; */
-	int IrqNum;
-	/*  */
+	unsigned int dev_idx =
+		(unsigned int)(uintptr_t)of_device_get_match_data(&pDev->dev);
+
 	LOG_DBG("- E.");
-	/* unregister char driver. */
+	if (dev_idx < ISP_DEV_NODE_NUM) {
+		if (isp_devs[dev_idx].irq > 0) {
+			free_irq(isp_devs[dev_idx].irq, NULL);
+			isp_devs[dev_idx].irq = 0;
+		}
+		if (isp_devs[dev_idx].regs) {
+			iounmap(isp_devs[dev_idx].regs);
+			isp_devs[dev_idx].regs = NULL;
+		}
+		isp_devs[dev_idx].dev = NULL;
+	}
+	if (nr_isp_devs > 0)
+		nr_isp_devs--;
+	if (nr_isp_devs > 0)
+		return;
+
+	/* unregister char driver once when last ISP node detaches */
 	ISP_UnregCharDev();
 
-	/* Release IRQ */
-	disable_irq(IspInfo.IrqNum);
-	IrqNum = platform_get_irq(pDev, 0);
-	free_irq(IrqNum, NULL);
-
-	/*  */
-	device_destroy(pIspClass, IspDevNo);
-	/*  */
-	class_destroy(pIspClass);
-	pIspClass = NULL;
+	if (pIspClass) {
+		device_destroy(pIspClass, IspDevNo);
+		class_destroy(pIspClass);
+		pIspClass = NULL;
+	}
 }
 
 static int ISP_suspend(struct platform_device *pDev, pm_message_t Mesg)
@@ -7743,6 +7723,20 @@ static int __init ISP_Init(void)
 	if ((Ret) < 0) {
 		LOG_NOTICE("platform_driver_register fail");
 		return Ret;
+	}
+
+	/*
+	 * Fallback-map CAMSYS config base (0x1a000000) if fw_devlink deferred
+	 * camsys@1a000000 due to its unprovided DTS clocks property.
+	 */
+	if (!isp_devs[ISP_CAMSYS_CONFIG_IDX].regs) {
+		node = of_find_compatible_node(NULL, NULL, "mediatek,camsys");
+		if (node) {
+			isp_devs[ISP_CAMSYS_CONFIG_IDX].regs = of_iomap(node, 0);
+			of_node_put(node);
+			LOG_INF("fallback-mapped camsys config base=%pK\n",
+				isp_devs[ISP_CAMSYS_CONFIG_IDX].regs);
+		}
 	}
 
 /* Use of_find_compatible_node() sensor registers from device tree */

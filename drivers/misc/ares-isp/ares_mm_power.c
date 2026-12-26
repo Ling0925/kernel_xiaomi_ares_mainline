@@ -509,7 +509,7 @@ post_on:
 		ares_topck_mux_enable(MUX_CCU, -1);
 		ares_topck_mux_enable(MUX_CAMTM, -1);
 		if (g_pwr.camsys)
-			writel_relaxed(0x1ffff, g_pwr.camsys + SUBSYS_CG_CLR);
+			writel_relaxed(0x3ffcf, g_pwr.camsys + SUBSYS_CG_CLR);
 		ares_mm_smi_config_cam_larbs(true);
 		break;
 	case MT6893_POWER_DOMAIN_CAM_RAWA:
@@ -549,21 +549,28 @@ post_on:
 	return 0;
 }
 
-static void ares_pd_hw_off(const struct ares_pd_desc *pd)
+static int ares_pd_hw_off(const struct ares_pd_desc *pd)
 {
 	void __iomem *ctl = g_pwr.spm + pd->ctl_offs;
 	u32 val;
-	int i, ret;
+	int i, j, ret;
 
 	if (!ares_pd_hw_is_on(pd))
-		return;
+		return 0;
 
+	/*
+	 * Keep MDP MTCMOS powered on once enabled: on ares with always-on
+	 * LK display (ares-lk-drm), MDP shares TOP_AXI_PROT_EN_MM bits
+	 * 6/7/8/9, TOP_AXI_PROT_EN bit 23, SMI_COMMON, and SUB_INFRA_VDNR
+	 * with DISP/INFRA. Powering down MDP while DISP is active can stall
+	 * DISP and deadlock the INFRA/SUB_INFRA fabric.
+	 */
 	if (pd->domain_id == MT6893_POWER_DOMAIN_MDP)
-		ares_mm_iommu_hw_suspend(1);
+		return 0;
 
 	writel((SPM_PROJECT_CODE << 16) | BIT(0), g_pwr.spm + SPM_POWERON_CONFIG_EN);
 
-	/* Enable bus protection in forward order */
+	/* Enable bus protection in forward order; roll back on timeout */
 	for (i = 0; i < (int)pd->num_bp; i++) {
 		const struct ares_bp_step *bp = &pd->bp[i];
 
@@ -572,9 +579,14 @@ static void ares_pd_hw_off(const struct ares_pd_desc *pd)
 						val, (val & bp->mask) == bp->mask,
 						10, 5000);
 		if (ret) {
-			pr_warn("ares_isp_mm: pd %s bp[%d] set timeout (sta=0x%x mask=0x%x)\n",
+			pr_warn("ares_isp_mm: pd %s bp[%d] set timeout (sta=0x%x mask=0x%x), rolling back\n",
 				pd->name, i, val, bp->mask);
-			return;
+			for (j = i; j >= 0; j--) {
+				writel(pd->bp[j].mask,
+				       g_pwr.infra + pd->bp[j].clr_ofs);
+				udelay(1);
+			}
+			return ret;
 		}
 	}
 
@@ -602,6 +614,7 @@ static void ares_pd_hw_off(const struct ares_pd_desc *pd)
 
 	readl_poll_timeout_atomic(g_pwr.spm + SPM_PWR_STATUS, val,
 				  !(val & pd->sta_mask), 10, 5000);
+	return 0;
 }
 
 static int ares_mm_power_get_locked(u32 domain_id)
@@ -650,8 +663,8 @@ static void ares_mm_power_put_locked(u32 domain_id)
 	pd = &ares_pds[idx];
 	g_pwr.refcnt[idx]--;
 	if (g_pwr.refcnt[idx] == 0) {
-		ares_pd_hw_off(pd);
-		if (pd->parent_id >= 0)
+		int ret = ares_pd_hw_off(pd);
+		if (!ret && pd->parent_id >= 0)
 			ares_mm_power_put_locked((u32)pd->parent_id);
 	}
 }

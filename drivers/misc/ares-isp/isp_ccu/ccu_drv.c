@@ -494,7 +494,7 @@ int ccu_clock_enable(void)
 		ret = ares_mm_power_get(MT6893_POWER_DOMAIN_CAM);
 		if (ret)
 			LOG_ERR("CAM_PWR enable fail: %d\n", ret);
-		ares_mm_camsys_cg_enable(0x1ffff);
+		ares_mm_camsys_cg_enable(0x3ffcf);
 		ares_mm_smi_config_cam_larbs(true);
 	}
 	_clk_count++;
@@ -510,7 +510,8 @@ void ccu_clock_disable(void)
 	if (_clk_count > 0) {
 		_clk_count--;
 		if (_clk_count == 0) {
-			ares_mm_camsys_cg_disable(0x1ffff);
+			/* Only gate CCU0/CCU1 CGs (bits 13..14), never CAM/LARB/SENINF */
+			ares_mm_camsys_cg_disable(BIT(13) | BIT(14));
 			ares_mm_power_put(MT6893_POWER_DOMAIN_CAM);
 		}
 	}
