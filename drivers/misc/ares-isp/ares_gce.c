@@ -119,7 +119,8 @@ struct ares_gce_state {
 	void __iomem *base;
 	int irq;
 	struct ares_gce_thr thr[ARES_GCE_NUM_THR];
-	atomic_t next_thr;
+	spinlock_t thr_alloc_lock;
+	wait_queue_head_t thr_wq;
 	spinlock_t irq_lock;
 	bool initialized;
 };
@@ -477,7 +478,6 @@ static irqreturn_t ares_gce_isr(int irq, void *dev_id)
 			thr->status = 0;
 		}
 		thr->pkt = NULL;
-		thr->busy = false;
 		complete(&thr->done);
 		handled = true;
 	}
@@ -485,31 +485,70 @@ static irqreturn_t ares_gce_isr(int irq, void *dev_id)
 	return handled ? IRQ_HANDLED : IRQ_NONE;
 }
 
+static struct ares_gce_thr *gce_acquire_thread(void)
+{
+	struct ares_gce_thr *thr = NULL;
+	unsigned long flags;
+	int i;
+
+	while (!thr) {
+		spin_lock_irqsave(&g_gce.thr_alloc_lock, flags);
+		for (i = 0; i < ARES_GCE_NUM_THR; i++) {
+			if (!g_gce.thr[i].busy) {
+				g_gce.thr[i].busy = true;
+				thr = &g_gce.thr[i];
+				break;
+			}
+		}
+		spin_unlock_irqrestore(&g_gce.thr_alloc_lock, flags);
+		if (thr)
+			break;
+		wait_event(g_gce.thr_wq, ({
+			bool avail = false;
+			unsigned long f2;
+
+			spin_lock_irqsave(&g_gce.thr_alloc_lock, f2);
+			for (i = 0; i < ARES_GCE_NUM_THR; i++) {
+				if (!g_gce.thr[i].busy) {
+					avail = true;
+					break;
+				}
+			}
+			spin_unlock_irqrestore(&g_gce.thr_alloc_lock, f2);
+			avail;
+		}));
+	}
+	return thr;
+}
+
+static void gce_release_thread(struct ares_gce_thr *thr)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&g_gce.thr_alloc_lock, flags);
+	thr->busy = false;
+	spin_unlock_irqrestore(&g_gce.thr_alloc_lock, flags);
+	wake_up(&g_gce.thr_wq);
+}
+
 int ares_gce_exec_sync(struct ares_gce_pkt *pkt, u32 prio, int timeout_ms)
 {
 	struct ares_gce_thr *thr;
-	unsigned int idx;
 	unsigned long jiffies_left;
 	int ret;
 
 	if (!g_gce.initialized || !pkt || !pkt->cmd_size)
 		return -EINVAL;
 
-	idx = (unsigned int)atomic_inc_return(&g_gce.next_thr) % ARES_GCE_NUM_THR;
-	thr = &g_gce.thr[idx];
+	thr = gce_acquire_thread();
 
 	mutex_lock(&thr->lock);
 	reinit_completion(&thr->done);
 	thr->pkt = pkt;
 	thr->status = 0;
-	thr->busy = true;
 
-	/* Ensure GCE1 clock & SW control enabled */
+	/* Ensure GCE1 clock enabled (global GCE_CTL_INT0/GCTL initialized once) */
 	ares_mm_gce_clk_enable(true);
-	writel_relaxed(readl_relaxed(g_gce.base + GCE_CTL_INT0) & ~BIT(16),
-		       g_gce.base + GCE_CTL_INT0);
-	writel_relaxed(GENMASK(2, 0), g_gce.base + GCE_GCTL_VALUE);
-	writel_relaxed(0x3200, g_gce.base + GCE_THR_SLOT_CYCLES);
 
 	gce_thread_reset(thr);
 	writel_relaxed(0, thr->base + GCE_THR_IRQ_STATUS);
@@ -526,21 +565,33 @@ int ares_gce_exec_sync(struct ares_gce_pkt *pkt, u32 prio, int timeout_ms)
 	jiffies_left = wait_for_completion_timeout(&thr->done,
 			msecs_to_jiffies(timeout_ms > 0 ? timeout_ms : 2000));
 	if (!jiffies_left) {
-		pr_err("ares_mdp_cmdq: GCE thr%d timeout (curr=0x%x end=0x%x wait=0x%x)\n",
-		       thr->id,
-		       readl_relaxed(thr->base + GCE_THR_CURR_ADDR),
-		       readl_relaxed(thr->base + GCE_THR_END_ADDR),
-		       readl_relaxed(thr->base + GCE_THR_WAIT_TOKEN));
+		u32 pc = readl_relaxed(thr->base + GCE_THR_CURR_ADDR);
+		u32 end = readl_relaxed(thr->base + GCE_THR_END_ADDR);
+		u32 wt = readl_relaxed(thr->base + GCE_THR_WAIT_TOKEN);
+		u64 inst = 0, prev_inst = 0;
+
+		if (pkt->va) {
+			u64 pc_pa = (u64)pc << MT6893_GCE_PA_SHIFT;
+			if (pc_pa >= pkt->pa &&
+			    pc_pa + GCE_INST_SIZE <= pkt->pa + pkt->buf_size) {
+				inst = *(u64 *)((u8 *)pkt->va + (pc_pa - pkt->pa));
+				if (pc_pa >= pkt->pa + GCE_INST_SIZE)
+					prev_inst = *(u64 *)((u8 *)pkt->va +
+						(pc_pa - pkt->pa - GCE_INST_SIZE));
+			}
+		}
+		pr_err("ares_mdp_cmdq: GCE thr%d timeout (curr=0x%x end=0x%x wait=0x%x inst=0x%016llx prev=0x%016llx)\n",
+		       thr->id, pc, end, wt, inst, prev_inst);
 		writel(0, thr->base + GCE_THR_ENABLE_TASK);
 		gce_thread_reset(thr);
 		thr->pkt = NULL;
-		thr->busy = false;
 		ret = -ETIMEDOUT;
 	} else {
 		ret = thr->status;
 	}
 
 	mutex_unlock(&thr->lock);
+	gce_release_thread(thr);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(ares_gce_exec_sync);
@@ -551,7 +602,8 @@ int ares_gce_init(void)
 	int i, ret;
 
 	spin_lock_init(&g_gce.irq_lock);
-	atomic_set(&g_gce.next_thr, 0);
+	spin_lock_init(&g_gce.thr_alloc_lock);
+	init_waitqueue_head(&g_gce.thr_wq);
 
 	g_gce.pdev = platform_device_register_simple("ares-mdp-gce", -1, NULL, 0);
 	if (IS_ERR(g_gce.pdev))
@@ -609,6 +661,7 @@ int ares_gce_init(void)
 	writel_relaxed(readl_relaxed(g_gce.base + GCE_CTL_INT0) & ~BIT(16),
 		       g_gce.base + GCE_CTL_INT0);
 	writel_relaxed(GENMASK(2, 0), g_gce.base + GCE_GCTL_VALUE);
+	writel_relaxed(0x3200, g_gce.base + GCE_THR_SLOT_CYCLES);
 	for (i = 0; i < 512; i++)
 		ares_gce_set_token(i, false);
 	for (i = 700; i <= 704; i++)

@@ -5742,8 +5742,8 @@ static signed int DIP_P2_BufQue_CTRL_FUNC(
 		}
 
 #ifdef P2_DBG_LOG
-		LOG_INF("DIP_P2_BUFQUE_CTRL_WAIT_FRAME\n");
-		LOG_INF("after pty/pID/cID (%d/0x%x/0x%x),idx(%d)\n",
+		LOG_DBG("DIP_P2_BUFQUE_CTRL_WAIT_FRAME\n");
+		LOG_DBG("after pty/pID/cID (%d/0x%x/0x%x),idx(%d)\n",
 			property, param.processID, param.callerID, idx);
 #endif
 		if (idx ==  -1) {
@@ -5865,7 +5865,7 @@ static signed int DIP_FLUSH_IRQ(struct DIP_WAIT_IRQ_STRUCT *irqinfo)
 {
 	unsigned long flags;
 
-	LOG_INF("type(%d)userKey(%d)St(0x%x)",
+	LOG_DBG("type(%d)userKey(%d)St(0x%x)",
 		irqinfo->Type,
 		irqinfo->EventInfo.UserKey,
 		irqinfo->EventInfo.Status);
@@ -6026,11 +6026,11 @@ static long DIP_ioctl(
 				IrqInfo.EventInfo.UserKey = 0;
 			}
 #ifdef ENABLE_WAITIRQ_LOG
-			LOG_INF("IRQ type(%d), userKey(%d), timeout(%d)\n",
+			LOG_DBG("IRQ type(%d), userKey(%d), timeout(%d)\n",
 				IrqInfo.Type,
 				IrqInfo.EventInfo.UserKey,
 				IrqInfo.EventInfo.Timeout);
-			LOG_INF("userkey(%d), status(%d)\n",
+			LOG_DBG("userkey(%d), status(%d)\n",
 				IrqInfo.EventInfo.UserKey,
 				IrqInfo.EventInfo.Status);
 #endif

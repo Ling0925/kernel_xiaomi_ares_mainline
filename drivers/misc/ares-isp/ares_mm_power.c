@@ -534,11 +534,19 @@ post_on:
 	case MT6893_POWER_DOMAIN_ISP:
 		if (g_pwr.imgsys[0])
 			writel_relaxed(0x1c7, g_pwr.imgsys[0] + SUBSYS_CG_CLR);
+		if (g_pwr.mdpsys) {
+			writel_relaxed(BIT(5) | BIT(6), g_pwr.mdpsys + MDPSYS_CG1_CLR);
+			writel_relaxed(BIT(0) | BIT(1), g_pwr.mdpsys + MDPSYS_CG2_CLR);
+		}
 		ares_mm_smi_config_img_larbs(0, true);
 		break;
 	case MT6893_POWER_DOMAIN_ISP2:
 		if (g_pwr.imgsys[1])
 			writel_relaxed(0x1c7, g_pwr.imgsys[1] + SUBSYS_CG_CLR);
+		if (g_pwr.mdpsys) {
+			writel_relaxed(BIT(7) | BIT(9), g_pwr.mdpsys + MDPSYS_CG1_CLR);
+			writel_relaxed(BIT(8) | BIT(9), g_pwr.mdpsys + MDPSYS_CG2_CLR);
+		}
 		ares_mm_smi_config_img_larbs(1, true);
 		break;
 	case MT6893_POWER_DOMAIN_IPE:
