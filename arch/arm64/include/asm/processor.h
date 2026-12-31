@@ -52,7 +52,12 @@
  * TASK_UNMAPPED_BASE - the lower boundary of the mmap VM area.
  */
 
-#define DEFAULT_MAP_WINDOW_64	(UL(1) << VA_BITS_MIN)
+/*
+ * Cap default 64-bit user VA window to 39-bit (512 GiB) matching stock Android
+ * GKI / MT6893 kernels so Unity IL2CPP / BoehmGC / LuaJIT games do not crash
+ * on 48-bit pointers, while keeping kernel VA_BITS=52 ABI intact for modules.
+ */
+#define DEFAULT_MAP_WINDOW_64	(UL(1) << 39)
 #define TASK_SIZE_64		(UL(1) << vabits_actual)
 #define TASK_SIZE_MAX		(UL(1) << VA_BITS)
 

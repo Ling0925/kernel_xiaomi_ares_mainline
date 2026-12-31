@@ -21,8 +21,10 @@
 #include <linux/mfd/syscon.h>
 #include <linux/regmap.h>
 #include <linux/platform_device.h>
+#include <linux/reboot.h>
 #include <linux/regulator/driver.h>
 #include <linux/regulator/of_regulator.h>
+#include <linux/rtc.h>
 #include <linux/mutex.h>
 #include <linux/of_platform.h>
 #include <linux/spmi.h>
@@ -78,11 +80,62 @@
 #define ARES_VCN33_2_OP_CFG		0x1c14
 #define ARES_VPU_VOSEL			0x14ac
 #define ARES_MT6359_TOP_INT_STATUS0	0x019e
+#define ARES_MT6359_SCK_TOP_INT_CON0_SET	0x052a
+#define ARES_MT6359_SCK_TOP_INT_CON0_CLR	0x052c
+#define ARES_MT6359_SCK_TOP_INT_MASK_CLR	0x0532
+#define ARES_MT6359_SCK_TOP_INT_STATUS0		0x0534
+#define ARES_MT6359_RTC_INT_BIT			BIT(0)
 #define ARES_MT6359_PSC_INT_CON0_SET	0x0912
 #define ARES_MT6359_PSC_INT_CON0_CLR	0x0914
 #define ARES_MT6359_PSC_INT_MASK_CLR	0x091a
 #define ARES_MT6359_PSC_INT_STATUS0	0x091c
 #define ARES_MT6359_PWRKEY_INT_BITS	(BIT(0) | BIT(2))
+#define ARES_MT6359_TOP_TMA_KEY		0x03a8
+#define ARES_MT6359_TMA_UNLOCK_KEY	0x9ca7
+#define ARES_MT6359_RTC_BBPU		0x0588
+#define ARES_MT6359_RTC_BBPU_KEY	0x4300
+#define ARES_MT6359_RTC_BBPU_CBUSY	BIT(6)
+#define ARES_MT6359_RTC_BBPU_RELOAD	BIT(5)
+#define ARES_MT6359_RTC_BBPU_CLR	BIT(1)
+#define ARES_MT6359_RTC_BBPU_PWREN	BIT(0)
+#define ARES_MT6359_RTC_IRQ_STA		0x058a
+#define ARES_MT6359_RTC_IRQ_STA_AL	BIT(0)
+#define ARES_MT6359_RTC_IRQ_EN		0x058c
+#define ARES_MT6359_RTC_IRQ_EN_AL	BIT(0)
+#define ARES_MT6359_RTC_IRQ_EN_ONESHOT	BIT(2)
+#define ARES_MT6359_RTC_IRQ_EN_ONESHOT_AL (ARES_MT6359_RTC_IRQ_EN_ONESHOT | ARES_MT6359_RTC_IRQ_EN_AL)
+#define ARES_MT6359_RTC_AL_MASK		0x0590
+#define ARES_MT6359_RTC_AL_MASK_DOW	BIT(4)
+#define ARES_MT6359_RTC_TC_SEC		0x0592
+#define ARES_MT6359_RTC_TC_MIN		0x0594
+#define ARES_MT6359_RTC_TC_HOU		0x0596
+#define ARES_MT6359_RTC_TC_DOM		0x0598
+#define ARES_MT6359_RTC_TC_DOW		0x059a
+#define ARES_MT6359_RTC_TC_MTH		0x059c
+#define ARES_MT6359_RTC_TC_YEA		0x059e
+#define ARES_MT6359_RTC_AL_SEC		0x05a0
+#define ARES_MT6359_RTC_AL_MIN		0x05a2
+#define ARES_MT6359_RTC_AL_HOU		0x05a4
+#define ARES_MT6359_RTC_AL_DOM		0x05a6
+#define ARES_MT6359_RTC_AL_DOW		0x05a8
+#define ARES_MT6359_RTC_AL_MTH		0x05aa
+#define ARES_MT6359_RTC_AL_YEA		0x05ac
+#define ARES_MT6359_RTC_PDN1		0x05b4
+#define ARES_MT6359_RTC_PDN2		0x05b6
+#define ARES_MT6359_RTC_PDN2_PWRON_ALARM BIT(4)
+#define ARES_MT6359_RTC_PDN1_REC_MASK	GENMASK(5, 4)
+#define ARES_MT6359_RTC_PDN1_REC_VAL	BIT(4)
+#define ARES_MT6359_RTC_PDN1_PWRON_TIME	BIT(7)
+#define ARES_MT6359_RTC_PDN1_FASTBOOT	BIT(13)
+#define ARES_MT6359_RTC_WRTGR		0x05c2
+#define ARES_MT6359_RTC_MIN_YEAR_OFFSET	68 /* HW YEA 0 = 1968 (stock MTK RTC epoch) */
+#define ARES_MT6359_BUCK_VGPU11_DBG0	0x15a6
+#define ARES_MT6359_VCORE_BASE_UV	400000
+#define ARES_MT6359_VCORE_STEP_UV	6250
+#define ARES_MT6359_PPCCTL0		0x0a08
+#define ARES_MT6359_RG_PWRHOLD		BIT(0)
+#define ARES_MT6359_PSEQ_ELR1		0x0a56
+#define ARES_MT6359_RG_SDN_DLY_ENB	BIT(8)
 
 struct ares_vusb {
 	struct device *dev;
@@ -90,16 +143,21 @@ struct ares_vusb {
 	struct mutex lock;
 	struct regulator_dev *rdev;
 	struct input_dev *pwrkey_input;
+	struct rtc_device *rtc_dev;
 	struct delayed_work pwrkey_poll_work;
+	struct notifier_block reboot_nb;
 	int pwrkey_irq;
 	unsigned int pwrkey_spurious;
 	bool pwrkey_polling;
+	bool rtc_irq_enabled;
 	bool validated;
 	bool failed;
 	bool vs2_saved_valid;
 	u16 vs2_saved;
 	struct ares_radio_state radio;
 };
+
+static struct ares_vusb *g_ares_vusb;
 
 static unsigned int ares_pmif_fsm(u32 status)
 {
@@ -112,10 +170,15 @@ static int ares_vusb_transport_error(struct ares_vusb *vusb, int ret,
 	u32 init_done = readl(vusb->base + ARES_PMIF_INIT_DONE);
 	u32 status = readl(vusb->base + ARES_PMIF_SWINF2_STA);
 
-	vusb->failed = true;
+	if (!init_done)
+		vusb->failed = true;
+	else if (ares_pmif_fsm(status) == ARES_PMIF_FSM_WFVLDCLR)
+		writel(1, vusb->base + ARES_PMIF_SWINF2_VLDCLR);
+
 	dev_err_ratelimited(vusb->dev,
-			    "PMIF %s failed: %d; init=0x%08x STA=0x%08x FSM=%u; transport latched\n",
-			    where, ret, init_done, status, ares_pmif_fsm(status));
+			    "PMIF %s failed: %d; init=0x%08x STA=0x%08x FSM=%u%s\n",
+			    where, ret, init_done, status, ares_pmif_fsm(status),
+			    vusb->failed ? "; transport latched" : "; transient");
 	return ret;
 }
 
@@ -126,8 +189,10 @@ static int ares_vusb_check_pmif_state_locked(struct ares_vusb *vusb,
 	u32 init_done = readl(vusb->base + ARES_PMIF_INIT_DONE);
 	u32 status = readl(vusb->base + ARES_PMIF_SWINF2_STA);
 
-	if (!init_done || ares_pmif_fsm(status) != expected_fsm)
+	if (!init_done)
 		return ares_vusb_transport_error(vusb, -ENODEV, where);
+	if (ares_pmif_fsm(status) != expected_fsm)
+		return ares_vusb_transport_error(vusb, -EAGAIN, where);
 
 	return 0;
 }
@@ -150,12 +215,18 @@ static int ares_vusb_wait_pmif_state_locked(struct ares_vusb *vusb,
 
 static int ares_vusb_prepare_locked(struct ares_vusb *vusb)
 {
+	u32 init_done = readl(vusb->base + ARES_PMIF_INIT_DONE);
+	u32 status;
 	int ret;
 
-	ret = ares_vusb_check_pmif_state_locked(vusb, ARES_PMIF_FSM_IDLE,
-						"initialization check");
-	if (ret)
-		return ret;
+	if (!init_done)
+		return ares_vusb_transport_error(vusb, -ENODEV,
+						 "initialization check");
+
+	/* Clear any stale unread response before waiting for SWINF2 IDLE. */
+	status = readl(vusb->base + ARES_PMIF_SWINF2_STA);
+	if (ares_pmif_fsm(status) == ARES_PMIF_FSM_WFVLDCLR)
+		writel(1, vusb->base + ARES_PMIF_SWINF2_VLDCLR);
 
 	ret = ares_vusb_wait_pmif_state_locked(vusb, ARES_PMIF_FSM_IDLE,
 						"idle wait");
@@ -169,7 +240,29 @@ static int ares_vusb_prepare_locked(struct ares_vusb *vusb)
 static bool ares_vusb_read_allowed(u32 addr)
 {
 	switch (addr) {
+	case ARES_MT6359_SCK_TOP_INT_STATUS0:
+	case ARES_MT6359_RTC_BBPU:
+	case ARES_MT6359_RTC_IRQ_STA:
+	case ARES_MT6359_RTC_IRQ_EN:
+	case ARES_MT6359_RTC_AL_MASK:
+	case ARES_MT6359_RTC_TC_SEC:
+	case ARES_MT6359_RTC_TC_MIN:
+	case ARES_MT6359_RTC_TC_HOU:
+	case ARES_MT6359_RTC_TC_DOM:
+	case ARES_MT6359_RTC_TC_DOW:
+	case ARES_MT6359_RTC_TC_MTH:
+	case ARES_MT6359_RTC_TC_YEA:
+	case ARES_MT6359_RTC_AL_SEC:
+	case ARES_MT6359_RTC_AL_MIN:
+	case ARES_MT6359_RTC_AL_HOU:
+	case ARES_MT6359_RTC_AL_DOM:
+	case ARES_MT6359_RTC_AL_DOW:
+	case ARES_MT6359_RTC_AL_MTH:
+	case ARES_MT6359_RTC_AL_YEA:
+	case ARES_MT6359_RTC_PDN1:
+	case ARES_MT6359_RTC_PDN2:
 	case 0x05b8: /* RTC_SPAR0, 32K crystal state */
+	case ARES_MT6359_BUCK_VGPU11_DBG0:
 	case MT6359P_HWCID:
 	case MT6359_TOPSTATUS:
 	case ARES_MT6359_TOP_INT_STATUS0:
@@ -332,6 +425,26 @@ static int ares_pmif_write_locked(struct ares_vusb *vusb, u32 addr, u16 value)
 static int ares_vusb_write_locked(struct ares_vusb *vusb, u32 addr, u16 value)
 {
 	if (addr != MT6359P_RG_LDO_VUSB_EN_0_ADDR &&
+	    addr != ARES_MT6359_SCK_TOP_INT_CON0_SET &&
+	    addr != ARES_MT6359_SCK_TOP_INT_CON0_CLR &&
+	    addr != ARES_MT6359_SCK_TOP_INT_MASK_CLR &&
+	    addr != ARES_MT6359_SCK_TOP_INT_STATUS0 &&
+	    addr != ARES_MT6359_RTC_IRQ_EN &&
+	    addr != ARES_MT6359_RTC_AL_MASK &&
+	    addr != ARES_MT6359_RTC_TC_SEC &&
+	    addr != ARES_MT6359_RTC_TC_MIN &&
+	    addr != ARES_MT6359_RTC_TC_HOU &&
+	    addr != ARES_MT6359_RTC_TC_DOM &&
+	    addr != ARES_MT6359_RTC_TC_DOW &&
+	    addr != ARES_MT6359_RTC_TC_MTH &&
+	    addr != ARES_MT6359_RTC_TC_YEA &&
+	    addr != ARES_MT6359_RTC_AL_SEC &&
+	    addr != ARES_MT6359_RTC_AL_MIN &&
+	    addr != ARES_MT6359_RTC_AL_HOU &&
+	    addr != ARES_MT6359_RTC_AL_DOM &&
+	    addr != ARES_MT6359_RTC_AL_MTH &&
+	    addr != ARES_MT6359_RTC_AL_YEA &&
+	    addr != ARES_MT6359_RTC_WRTGR &&
 	    addr != ARES_MT6359_PSC_INT_CON0_SET &&
 	    addr != ARES_MT6359_PSC_INT_CON0_CLR &&
 	    addr != ARES_MT6359_PSC_INT_MASK_CLR &&
@@ -1297,10 +1410,30 @@ static void ares_power_key_poll_work_fn(struct work_struct *work)
 	schedule_delayed_work(&vusb->pwrkey_poll_work, msecs_to_jiffies(100));
 }
 
+static int ares_rtc_wrtgr_locked(struct ares_vusb *vusb)
+{
+	u16 bbpu = 0;
+	int ret, i;
+
+	ret = ares_vusb_write_locked(vusb, ARES_MT6359_RTC_WRTGR, 1);
+	if (ret)
+		return ret;
+	for (i = 0; i < 1000; i++) {
+		ret = ares_vusb_read_locked(vusb, ARES_MT6359_RTC_BBPU, &bbpu);
+		if (ret)
+			return ret;
+		if (!(bbpu & ARES_MT6359_RTC_BBPU_CBUSY))
+			return 0;
+		usleep_range(50, 100);
+	}
+	return -ETIMEDOUT;
+}
+
 static irqreturn_t ares_power_key_irq_fn(int irq, void *data)
 {
 	struct ares_vusb *vusb = data;
-	u16 psc_sta = 0;
+	u16 psc_sta = 0, sck_sta = 0, rtc_sta = 0, rtc_en = 0;
+	bool handled_pwrkey = false, handled_rtc = false;
 	int ret;
 
 	mutex_lock(&vusb->lock);
@@ -1312,23 +1445,54 @@ static irqreturn_t ares_power_key_irq_fn(int irq, void *data)
 	if (!ret && (psc_sta & ARES_MT6359_PWRKEY_INT_BITS)) {
 		ares_vusb_write_locked(vusb, ARES_MT6359_PSC_INT_STATUS0,
 				       psc_sta & ARES_MT6359_PWRKEY_INT_BITS);
-		vusb->pwrkey_spurious = 0;
-	} else {
-		vusb->pwrkey_spurious++;
+		handled_pwrkey = true;
 	}
+	if (vusb->rtc_irq_enabled) {
+		if (ares_vusb_read_locked(vusb, ARES_MT6359_SCK_TOP_INT_STATUS0,
+					  &sck_sta) == 0 &&
+		    (sck_sta & ARES_MT6359_RTC_INT_BIT)) {
+			(void)ares_vusb_read_locked(vusb, ARES_MT6359_RTC_IRQ_STA,
+						    &rtc_sta);
+			if (rtc_sta & ARES_MT6359_RTC_IRQ_STA_AL) {
+				if (ares_vusb_read_locked(vusb, ARES_MT6359_RTC_IRQ_EN,
+							  &rtc_en) == 0) {
+					rtc_en &= ~ARES_MT6359_RTC_IRQ_EN_AL;
+					if (ares_vusb_write_locked(vusb,
+								   ARES_MT6359_RTC_IRQ_EN,
+								   rtc_en) == 0)
+						(void)ares_rtc_wrtgr_locked(vusb);
+				}
+			}
+			(void)ares_vusb_write_locked(vusb,
+						     ARES_MT6359_SCK_TOP_INT_STATUS0,
+						     ARES_MT6359_RTC_INT_BIT);
+			handled_rtc = true;
+		}
+	}
+	if (handled_pwrkey || handled_rtc)
+		vusb->pwrkey_spurious = 0;
+	else
+		vusb->pwrkey_spurious++;
 	mutex_unlock(&vusb->lock);
 
-	if (!ret && (psc_sta & ARES_MT6359_PWRKEY_INT_BITS)) {
+	if (handled_pwrkey) {
+		pm_wakeup_event(vusb->dev, 2000);
 		ares_power_key_report(vusb, vusb->pwrkey_input);
-		return IRQ_HANDLED;
 	}
+	if (handled_rtc && vusb->rtc_dev) {
+		pm_wakeup_event(vusb->dev, 2000);
+		if (rtc_sta & ARES_MT6359_RTC_IRQ_STA_AL)
+			rtc_update_irq(vusb->rtc_dev, 1, RTC_IRQF | RTC_AF);
+	}
+	if (handled_pwrkey || handled_rtc)
+		return IRQ_HANDLED;
 
 	/* Guard against level-IRQ storm from unrelated unmasked MT6359 sub-IRQs. */
 	if (vusb->pwrkey_spurious >= 16) {
 		disable_irq_nosync(irq);
 		dev_warn(vusb->dev,
-			 "power key: PMIC IRQ %d fired unhandled (psc=0x%04x), falling back to 100 ms polling\n",
-			 irq, psc_sta);
+			 "power key: PMIC IRQ %d fired unhandled (psc=0x%04x sck=0x%04x), falling back to 100 ms polling\n",
+			 irq, psc_sta, sck_sta);
 		vusb->pwrkey_polling = true;
 		schedule_delayed_work(&vusb->pwrkey_poll_work,
 				      msecs_to_jiffies(100));
@@ -1409,6 +1573,461 @@ static int ares_power_key_register(struct ares_vusb *vusb)
 	return -EOPNOTSUPP;
 }
 #endif
+
+#if IS_REACHABLE(CONFIG_RTC_CLASS)
+static int ares_mt6359_rtc_read_time(struct device *dev, struct rtc_time *tm)
+{
+	struct ares_vusb *vusb = dev_get_drvdata(dev);
+	u16 sec = 0, min = 0, hou = 0, dom = 0, dow = 0, mth = 0, yea = 0, sec2 = 0;
+	int ret, tries = 0;
+
+	do {
+		mutex_lock(&vusb->lock);
+		if (!vusb->validated || vusb->failed) {
+			mutex_unlock(&vusb->lock);
+			return -EIO;
+		}
+		ret = ares_vusb_read_locked(vusb, ARES_MT6359_RTC_TC_SEC, &sec);
+		if (!ret)
+			ret = ares_vusb_read_locked(vusb, ARES_MT6359_RTC_TC_MIN, &min);
+		if (!ret)
+			ret = ares_vusb_read_locked(vusb, ARES_MT6359_RTC_TC_HOU, &hou);
+		if (!ret)
+			ret = ares_vusb_read_locked(vusb, ARES_MT6359_RTC_TC_DOM, &dom);
+		if (!ret)
+			ret = ares_vusb_read_locked(vusb, ARES_MT6359_RTC_TC_DOW, &dow);
+		if (!ret)
+			ret = ares_vusb_read_locked(vusb, ARES_MT6359_RTC_TC_MTH, &mth);
+		if (!ret)
+			ret = ares_vusb_read_locked(vusb, ARES_MT6359_RTC_TC_YEA, &yea);
+		if (!ret)
+			ret = ares_vusb_read_locked(vusb, ARES_MT6359_RTC_TC_SEC, &sec2);
+		mutex_unlock(&vusb->lock);
+		if (ret)
+			return ret;
+	} while ((sec2 & 0x3f) < (sec & 0x3f) && ++tries < 3);
+
+	tm->tm_sec = sec & 0x3f;
+	tm->tm_min = min & 0x3f;
+	tm->tm_hour = hou & 0x1f;
+	tm->tm_mday = dom & 0x1f;
+	tm->tm_wday = (dow & 0x07) ? ((dow & 0x07) - 1) : 0;
+	tm->tm_mon = (mth & 0x0f) - 1;
+	tm->tm_year = (yea & 0x7f) + ARES_MT6359_RTC_MIN_YEAR_OFFSET;
+	return rtc_valid_tm(tm);
+}
+
+static int ares_mt6359_rtc_set_time(struct device *dev, struct rtc_time *tm)
+{
+	struct ares_vusb *vusb = dev_get_drvdata(dev);
+	int hw_year = tm->tm_year - ARES_MT6359_RTC_MIN_YEAR_OFFSET;
+	int ret;
+
+	if (hw_year < 0 || hw_year > 127)
+		return -EINVAL;
+
+	mutex_lock(&vusb->lock);
+	if (!vusb->validated || vusb->failed) {
+		mutex_unlock(&vusb->lock);
+		return -EIO;
+	}
+	ret = ares_vusb_write_locked(vusb, ARES_MT6359_RTC_TC_SEC, tm->tm_sec & 0x3f);
+	if (!ret)
+		ret = ares_vusb_write_locked(vusb, ARES_MT6359_RTC_TC_MIN, tm->tm_min & 0x3f);
+	if (!ret)
+		ret = ares_vusb_write_locked(vusb, ARES_MT6359_RTC_TC_HOU, tm->tm_hour & 0x1f);
+	if (!ret)
+		ret = ares_vusb_write_locked(vusb, ARES_MT6359_RTC_TC_DOM, tm->tm_mday & 0x1f);
+	if (!ret)
+		ret = ares_vusb_write_locked(vusb, ARES_MT6359_RTC_TC_DOW, (tm->tm_wday + 1) & 0x07);
+	if (!ret)
+		ret = ares_vusb_write_locked(vusb, ARES_MT6359_RTC_TC_MTH, (tm->tm_mon + 1) & 0x0f);
+	if (!ret)
+		ret = ares_vusb_write_locked(vusb, ARES_MT6359_RTC_TC_YEA, hw_year & 0x7f);
+	if (!ret)
+		ret = ares_rtc_wrtgr_locked(vusb);
+	mutex_unlock(&vusb->lock);
+	return ret;
+}
+
+static int ares_mt6359_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alm)
+{
+	struct ares_vusb *vusb = dev_get_drvdata(dev);
+	struct rtc_time *tm = &alm->time;
+	u16 sec = 0, min = 0, hou = 0, dom = 0, mth = 0, yea = 0;
+	u16 irq_en = 0, pdn2 = 0;
+	int ret;
+
+	mutex_lock(&vusb->lock);
+	if (!vusb->validated || vusb->failed) {
+		mutex_unlock(&vusb->lock);
+		return -EIO;
+	}
+	ret = ares_vusb_read_locked(vusb, ARES_MT6359_RTC_IRQ_EN, &irq_en);
+	if (!ret)
+		ret = ares_vusb_read_locked(vusb, ARES_MT6359_RTC_PDN2, &pdn2);
+	if (!ret)
+		ret = ares_vusb_read_locked(vusb, ARES_MT6359_RTC_AL_SEC, &sec);
+	if (!ret)
+		ret = ares_vusb_read_locked(vusb, ARES_MT6359_RTC_AL_MIN, &min);
+	if (!ret)
+		ret = ares_vusb_read_locked(vusb, ARES_MT6359_RTC_AL_HOU, &hou);
+	if (!ret)
+		ret = ares_vusb_read_locked(vusb, ARES_MT6359_RTC_AL_DOM, &dom);
+	if (!ret)
+		ret = ares_vusb_read_locked(vusb, ARES_MT6359_RTC_AL_MTH, &mth);
+	if (!ret)
+		ret = ares_vusb_read_locked(vusb, ARES_MT6359_RTC_AL_YEA, &yea);
+	mutex_unlock(&vusb->lock);
+	if (ret)
+		return ret;
+
+	alm->enabled = !!(irq_en & ARES_MT6359_RTC_IRQ_EN_AL);
+	alm->pending = !!(pdn2 & ARES_MT6359_RTC_PDN2_PWRON_ALARM);
+	tm->tm_sec = sec & 0x3f;
+	tm->tm_min = min & 0x3f;
+	tm->tm_hour = hou & 0x1f;
+	tm->tm_mday = dom & 0x1f;
+	tm->tm_mon = (mth & 0x0f) - 1;
+	tm->tm_year = (yea & 0x7f) + ARES_MT6359_RTC_MIN_YEAR_OFFSET;
+	return 0;
+}
+
+static int ares_mt6359_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alm)
+{
+	struct ares_vusb *vusb = dev_get_drvdata(dev);
+	struct rtc_time *tm = &alm->time;
+	int hw_year = tm->tm_year - ARES_MT6359_RTC_MIN_YEAR_OFFSET;
+	u16 sec = 0, min = 0, hou = 0, dom = 0, mth = 0, yea = 0, irq_en = 0;
+	int ret;
+
+	if (hw_year < 0 || hw_year > 127)
+		return -EINVAL;
+
+	mutex_lock(&vusb->lock);
+	if (!vusb->validated || vusb->failed) {
+		mutex_unlock(&vusb->lock);
+		return -EIO;
+	}
+	ret = ares_vusb_read_locked(vusb, ARES_MT6359_RTC_IRQ_EN, &irq_en);
+	if (ret)
+		goto out;
+	if (alm->enabled) {
+		ret = ares_vusb_read_locked(vusb, ARES_MT6359_RTC_AL_SEC, &sec);
+		if (!ret)
+			ret = ares_vusb_read_locked(vusb, ARES_MT6359_RTC_AL_MIN, &min);
+		if (!ret)
+			ret = ares_vusb_read_locked(vusb, ARES_MT6359_RTC_AL_HOU, &hou);
+		if (!ret)
+			ret = ares_vusb_read_locked(vusb, ARES_MT6359_RTC_AL_DOM, &dom);
+		if (!ret)
+			ret = ares_vusb_read_locked(vusb, ARES_MT6359_RTC_AL_MTH, &mth);
+		if (!ret)
+			ret = ares_vusb_read_locked(vusb, ARES_MT6359_RTC_AL_YEA, &yea);
+		if (ret)
+			goto out;
+		sec = (sec & ~0x3fU) | (tm->tm_sec & 0x3fU);
+		min = (min & ~0x3fU) | (tm->tm_min & 0x3fU);
+		hou = (hou & ~0x1fU) | (tm->tm_hour & 0x1fU);
+		dom = (dom & ~0x1fU) | (tm->tm_mday & 0x1fU);
+		mth = (mth & ~0x0fU) | ((tm->tm_mon + 1) & 0x0fU);
+		yea = (yea & ~0x7fU) | (hw_year & 0x7fU);
+		ret = ares_vusb_write_locked(vusb, ARES_MT6359_RTC_AL_SEC, sec);
+		if (!ret)
+			ret = ares_vusb_write_locked(vusb, ARES_MT6359_RTC_AL_MIN, min);
+		if (!ret)
+			ret = ares_vusb_write_locked(vusb, ARES_MT6359_RTC_AL_HOU, hou);
+		if (!ret)
+			ret = ares_vusb_write_locked(vusb, ARES_MT6359_RTC_AL_DOM, dom);
+		if (!ret)
+			ret = ares_vusb_write_locked(vusb, ARES_MT6359_RTC_AL_MTH, mth);
+		if (!ret)
+			ret = ares_vusb_write_locked(vusb, ARES_MT6359_RTC_AL_YEA, yea);
+		if (!ret)
+			ret = ares_vusb_write_locked(vusb, ARES_MT6359_RTC_AL_MASK,
+						     ARES_MT6359_RTC_AL_MASK_DOW);
+		if (!ret)
+			ret = ares_vusb_write_locked(vusb, ARES_MT6359_RTC_IRQ_EN,
+						     irq_en | ARES_MT6359_RTC_IRQ_EN_ONESHOT_AL);
+	} else {
+		ret = ares_vusb_write_locked(vusb, ARES_MT6359_RTC_IRQ_EN,
+					     irq_en & ~ARES_MT6359_RTC_IRQ_EN_ONESHOT_AL);
+	}
+	if (!ret)
+		ret = ares_rtc_wrtgr_locked(vusb);
+out:
+	mutex_unlock(&vusb->lock);
+	return ret;
+}
+
+static int ares_mt6359_rtc_alarm_irq_enable(struct device *dev, unsigned int enabled)
+{
+	struct ares_vusb *vusb = dev_get_drvdata(dev);
+	u16 irq_en = 0;
+	int ret;
+
+	mutex_lock(&vusb->lock);
+	if (!vusb->validated || vusb->failed) {
+		mutex_unlock(&vusb->lock);
+		return -EIO;
+	}
+	ret = ares_vusb_read_locked(vusb, ARES_MT6359_RTC_IRQ_EN, &irq_en);
+	if (!ret) {
+		if (enabled)
+			irq_en |= ARES_MT6359_RTC_IRQ_EN_ONESHOT_AL;
+		else
+			irq_en &= ~ARES_MT6359_RTC_IRQ_EN_ONESHOT_AL;
+		ret = ares_vusb_write_locked(vusb, ARES_MT6359_RTC_IRQ_EN, irq_en);
+	}
+	if (!ret)
+		ret = ares_rtc_wrtgr_locked(vusb);
+	mutex_unlock(&vusb->lock);
+	return ret;
+}
+
+static const struct rtc_class_ops ares_mt6359_rtc_ops = {
+	.read_time = ares_mt6359_rtc_read_time,
+	.set_time = ares_mt6359_rtc_set_time,
+	.read_alarm = ares_mt6359_rtc_read_alarm,
+	.set_alarm = ares_mt6359_rtc_set_alarm,
+	.alarm_irq_enable = ares_mt6359_rtc_alarm_irq_enable,
+};
+
+static int ares_rtc_register(struct ares_vusb *vusb)
+{
+	struct rtc_device *rtc;
+	u16 dummy = 0;
+	int ret;
+
+	if (vusb->pwrkey_irq <= 0)
+		return -ENODEV;
+
+	device_init_wakeup(vusb->dev, true);
+	rtc = devm_rtc_allocate_device(vusb->dev);
+	if (IS_ERR(rtc))
+		return PTR_ERR(rtc);
+
+	rtc->ops = &ares_mt6359_rtc_ops;
+	rtc->range_min = mktime64(1968, 1, 1, 0, 0, 0);
+	rtc->range_max = mktime64(2095, 12, 31, 23, 59, 59);
+	vusb->rtc_dev = rtc;
+
+	mutex_lock(&vusb->lock);
+	/* Clear any pending RTC interrupt before unmasking SCK_TOP RTC bit 0. */
+	(void)ares_vusb_read_locked(vusb, ARES_MT6359_RTC_IRQ_STA, &dummy);
+	(void)ares_vusb_write_locked(vusb, ARES_MT6359_SCK_TOP_INT_STATUS0,
+				     ARES_MT6359_RTC_INT_BIT);
+	(void)ares_vusb_write_locked(vusb, ARES_MT6359_SCK_TOP_INT_MASK_CLR,
+				     ARES_MT6359_RTC_INT_BIT);
+	(void)ares_vusb_write_locked(vusb, ARES_MT6359_SCK_TOP_INT_CON0_SET,
+				     ARES_MT6359_RTC_INT_BIT);
+	vusb->rtc_irq_enabled = true;
+	mutex_unlock(&vusb->lock);
+
+	ret = devm_rtc_register_device(rtc);
+	if (ret) {
+		mutex_lock(&vusb->lock);
+		vusb->rtc_irq_enabled = false;
+		(void)ares_vusb_write_locked(vusb, ARES_MT6359_SCK_TOP_INT_CON0_CLR,
+					     ARES_MT6359_RTC_INT_BIT);
+		mutex_unlock(&vusb->lock);
+		vusb->rtc_dev = NULL;
+		return ret;
+	}
+	dev_info(vusb->dev, "MT6359P hardware RTC (/dev/rtc%d, alarm wakeup via PMIC IRQ %d) ready\n",
+		 rtc->id, vusb->pwrkey_irq);
+	return 0;
+}
+#else
+static int ares_rtc_register(struct ares_vusb *vusb)
+{
+	return -EOPNOTSUPP;
+}
+#endif
+
+int ares_pmic_get_vcore_uv(void);
+int ares_pmic_get_vcore_uv(void)
+{
+	struct ares_vusb *vusb = READ_ONCE(g_ares_vusb);
+	u16 reg = 0;
+	int ret;
+
+	if (!vusb)
+		return -ENODEV;
+	mutex_lock(&vusb->lock);
+	if (!vusb->validated || vusb->failed)
+		ret = -EIO;
+	else
+		ret = ares_vusb_read_locked(vusb, ARES_MT6359_BUCK_VGPU11_DBG0, &reg);
+	mutex_unlock(&vusb->lock);
+	if (ret)
+		return ret;
+	return ARES_MT6359_VCORE_BASE_UV + (int)(reg & 0x7fU) * ARES_MT6359_VCORE_STEP_UV;
+}
+EXPORT_SYMBOL_GPL(ares_pmic_get_vcore_uv);
+
+static int ares_pmif_read_atomic(struct ares_vusb *vusb, u32 addr, u16 *val)
+{
+	u32 st;
+	int ret;
+
+	ret = readl_poll_timeout_atomic(vusb->base + ARES_PMIF_SWINF2_STA, st,
+					ares_pmif_fsm(st) == ARES_PMIF_FSM_IDLE,
+					10, 10000);
+	if (ret)
+		return ret;
+	writel(addr, vusb->base + ARES_PMIF_SWINF2_ACC);
+	ret = readl_poll_timeout_atomic(vusb->base + ARES_PMIF_SWINF2_STA, st,
+					ares_pmif_fsm(st) == ARES_PMIF_FSM_WFVLDCLR,
+					10, 10000);
+	if (ret)
+		return ret;
+	*val = readl(vusb->base + ARES_PMIF_SWINF2_RDATA) & ARES_PMIF_VALUE_MASK;
+	writel(1, vusb->base + ARES_PMIF_SWINF2_VLDCLR);
+	return readl_poll_timeout_atomic(vusb->base + ARES_PMIF_SWINF2_STA, st,
+					 ares_pmif_fsm(st) == ARES_PMIF_FSM_IDLE,
+					 10, 10000);
+}
+
+static int ares_pmif_write_atomic(struct ares_vusb *vusb, u32 addr, u16 val)
+{
+	u32 st;
+	int ret;
+
+	ret = readl_poll_timeout_atomic(vusb->base + ARES_PMIF_SWINF2_STA, st,
+					ares_pmif_fsm(st) == ARES_PMIF_FSM_IDLE,
+					10, 10000);
+	if (ret)
+		return ret;
+	writel(val, vusb->base + ARES_PMIF_SWINF2_WDATA);
+	wmb();
+	writel(ARES_PMIF_WRITE_BIT | addr, vusb->base + ARES_PMIF_SWINF2_ACC);
+	return readl_poll_timeout_atomic(vusb->base + ARES_PMIF_SWINF2_STA, st,
+					 ares_pmif_fsm(st) == ARES_PMIF_FSM_IDLE,
+					 10, 10000);
+}
+
+static void ares_rtc_wrtgr_atomic(struct ares_vusb *vusb)
+{
+	u16 bbpu = 0;
+	int i;
+
+	if (ares_pmif_write_atomic(vusb, ARES_MT6359_RTC_WRTGR, 1))
+		return;
+	for (i = 0; i < 2000; i++) {
+		if (ares_pmif_read_atomic(vusb, ARES_MT6359_RTC_BBPU, &bbpu) == 0 &&
+		    !(bbpu & ARES_MT6359_RTC_BBPU_CBUSY))
+			break;
+		udelay(100);
+	}
+}
+
+static int ares_mt6359_reboot_notify(struct notifier_block *nb,
+				     unsigned long action, void *data)
+{
+	struct ares_vusb *vusb = container_of(nb, struct ares_vusb, reboot_nb);
+	const char *cmd = data;
+	u16 pdn1 = 0, next;
+	int ret;
+
+	if (action != SYS_RESTART || !cmd)
+		return NOTIFY_DONE;
+
+	if (strcmp(cmd, "bootloader") != 0 && strcmp(cmd, "recovery") != 0)
+		return NOTIFY_DONE;
+
+	mutex_lock(&vusb->lock);
+	ret = ares_pmif_read_atomic(vusb, ARES_MT6359_RTC_PDN1, &pdn1);
+	if (!ret) {
+		if (!strcmp(cmd, "bootloader")) {
+			next = pdn1 | ARES_MT6359_RTC_PDN1_FASTBOOT;
+		} else {
+			next = (pdn1 & ~(ARES_MT6359_RTC_PDN1_REC_MASK |
+					 ARES_MT6359_RTC_PDN1_PWRON_TIME)) |
+			       ARES_MT6359_RTC_PDN1_REC_VAL;
+		}
+		ret = ares_pmif_write_atomic(vusb, ARES_MT6359_RTC_PDN1, next);
+		if (!ret)
+			ares_rtc_wrtgr_atomic(vusb);
+	}
+	mutex_unlock(&vusb->lock);
+
+	if (ret)
+		dev_warn(vusb->dev, "MT6359P RTC reboot-mode '%s' mark failed: %d\n",
+			 cmd, ret);
+	else
+		dev_info(vusb->dev, "MT6359P RTC_PDN1 marked for %s (0x%04x -> 0x%04x)\n",
+			 cmd, pdn1, next);
+
+	return NOTIFY_DONE;
+}
+
+static int ares_mt6359_power_off(struct sys_off_data *data)
+{
+	struct ares_vusb *vusb = data->cb_data;
+	u16 val = 0;
+	int i;
+
+	/* Exact stock MT6359P mt_power_off(): clear LPSD/BBPU, enable SDN delay, drop RG_PWRHOLD */
+	ares_pmif_write_atomic(vusb, ARES_MT6359_RTC_BBPU,
+			       ARES_MT6359_RTC_BBPU_KEY |
+			       ARES_MT6359_RTC_BBPU_CLR |
+			       ARES_MT6359_RTC_BBPU_PWREN);
+	ares_pmif_write_atomic(vusb, ARES_MT6359_RTC_AL_MASK,
+			       ARES_MT6359_RTC_AL_MASK_DOW);
+	ares_rtc_wrtgr_atomic(vusb);
+
+	for (i = 0; i < 2000; i++) {
+		if (ares_pmif_read_atomic(vusb, ARES_MT6359_RTC_BBPU, &val) == 0 &&
+		    !(val & ARES_MT6359_RTC_BBPU_CLR))
+			break;
+		udelay(100);
+	}
+
+	if (ares_pmif_read_atomic(vusb, ARES_MT6359_RTC_BBPU, &val) == 0) {
+		ares_pmif_write_atomic(vusb, ARES_MT6359_RTC_BBPU,
+				       (val & 0x00ff) |
+				       ARES_MT6359_RTC_BBPU_KEY |
+				       ARES_MT6359_RTC_BBPU_RELOAD);
+		ares_rtc_wrtgr_atomic(vusb);
+	}
+
+	ares_pmif_write_atomic(vusb, ARES_MT6359_TOP_TMA_KEY,
+			       ARES_MT6359_TMA_UNLOCK_KEY);
+	if (ares_pmif_read_atomic(vusb, ARES_MT6359_PSEQ_ELR1, &val) == 0)
+		ares_pmif_write_atomic(vusb, ARES_MT6359_PSEQ_ELR1,
+				       val & ~ARES_MT6359_RG_SDN_DLY_ENB);
+	ares_pmif_write_atomic(vusb, ARES_MT6359_TOP_TMA_KEY, 0);
+
+	if (ares_pmif_read_atomic(vusb, ARES_MT6359_PPCCTL0, &val) == 0)
+		ares_pmif_write_atomic(vusb, ARES_MT6359_PPCCTL0,
+				       val & ~ARES_MT6359_RG_PWRHOLD);
+	else
+		ares_pmif_write_atomic(vusb, ARES_MT6359_PPCCTL0, 0);
+
+	/* On battery, MT6359P cuts all rails within ~50 ms. */
+	mdelay(1000);
+
+	/*
+	 * Still executing means external USB/charger VBUS is holding PMIC alive.
+	 * Restore RG_PWRHOLD and RTC_BBPU_PWREN before triggering a clean warm
+	 * restart so MT6893 Preloader/LK enters NORMAL_BOOT instead of hanging
+	 * in legacy off-mode KPOC charging.
+	 */
+	if (ares_pmif_read_atomic(vusb, ARES_MT6359_PPCCTL0, &val) == 0)
+		ares_pmif_write_atomic(vusb, ARES_MT6359_PPCCTL0,
+				       val | ARES_MT6359_RG_PWRHOLD);
+	else
+		ares_pmif_write_atomic(vusb, ARES_MT6359_PPCCTL0,
+				       ARES_MT6359_RG_PWRHOLD);
+	ares_pmif_write_atomic(vusb, ARES_MT6359_RTC_BBPU,
+			       ARES_MT6359_RTC_BBPU_KEY |
+			       ARES_MT6359_RTC_BBPU_PWREN);
+	ares_rtc_wrtgr_atomic(vusb);
+	pr_emerg("ares-mt6893-vusb-fw: charger present during power-off; PWRHOLD restored, restarting cleanly\n");
+	do_kernel_restart(NULL);
+	return NOTIFY_DONE;
+}
 
 static int ares_vusb_probe(struct platform_device *pdev)
 {
@@ -1517,6 +2136,7 @@ static int ares_vusb_probe(struct platform_device *pdev)
 
 registered:
 	platform_set_drvdata(pdev, vusb);
+	WRITE_ONCE(g_ares_vusb, vusb);
 	if (of_property_read_bool(pdev->dev.of_node, "xiaomi,audio-pmic-regmap")) {
 		struct regmap *audio;
 
@@ -1536,6 +2156,24 @@ registered:
 				"power key registration failed: %d; regulators retained\n",
 				ret);
 	}
+	ret = ares_rtc_register(vusb);
+	if (ret && ret != -EOPNOTSUPP)
+		dev_warn(&pdev->dev, "MT6359P RTC registration failed: %d\n", ret);
+	vusb->reboot_nb.notifier_call = ares_mt6359_reboot_notify;
+	vusb->reboot_nb.priority = 128;
+	ret = devm_register_reboot_notifier(vusb->dev, &vusb->reboot_nb);
+	if (ret)
+		dev_warn(&pdev->dev, "MT6359P RTC reboot-mode handler failed: %d\n", ret);
+	else
+		dev_info(&pdev->dev, "MT6359P RTC_PDN1 reboot-mode handler registered\n");
+	ret = devm_register_sys_off_handler(vusb->dev,
+					    SYS_OFF_MODE_POWER_OFF,
+					    SYS_OFF_PRIO_HIGH,
+					    ares_mt6359_power_off, vusb);
+	if (ret)
+		dev_warn(&pdev->dev, "MT6359P power-off handler registration failed: %d\n", ret);
+	else
+		dev_info(&pdev->dev, "MT6359P RG_PWRHOLD hardware power-off handler registered\n");
 	return 0;
 }
 

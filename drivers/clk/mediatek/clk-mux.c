@@ -206,8 +206,15 @@ static int mtk_clk_mux_set_parent_setclr_lock(struct clk_hw *hw, u8 index)
 				index << mux->data->mux_shift);
 
 		if (mux->data->upd_shift >= 0) {
+			u32 upd_val;
+
 			regmap_write(mux->regmap, mux->data->upd_ofs,
 					BIT(mux->data->upd_shift));
+			/* Wait for CLK_CFG_UPDATE to clear so glitchless mux switch completes before PLL changes. */
+			regmap_read_poll_timeout_atomic(mux->regmap, mux->data->upd_ofs,
+							upd_val,
+							!(upd_val & BIT(mux->data->upd_shift)),
+							1, 50);
 			mux->reparent = true;
 		}
 	}

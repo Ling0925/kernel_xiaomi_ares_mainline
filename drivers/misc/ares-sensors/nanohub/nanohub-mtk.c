@@ -107,8 +107,10 @@ int nanohub_ipi_write(void *data, u8 *tx, int length, int timeout)
 		usleep_range(100, 200);
 	}
 
-	if (ret == SCP_IPI_BUSY)
-		pr_debug("%s ipi busy, ret=%d\n", __func__, ret);
+	if (ret != SCP_IPI_DONE)
+		pr_err_ratelimited("%s ipi fail ret=%d ready=%d len=%d\n",
+				   __func__, ret,
+				   READ_ONCE(scp_nano_ipi_status), length);
 
 	if (ret == SCP_IPI_DONE)
 		return length;
@@ -118,18 +120,28 @@ int nanohub_ipi_write(void *data, u8 *tx, int length, int timeout)
 
 int nanohub_ipi_read(void *data, u8 *rx, int max_length, int timeout)
 {
+	long wait_ret;
 	int ret;
 	const int min_size = sizeof(struct nanohub_packet) +
 		 sizeof(struct nanohub_packet_crc);
 
 	if (max_length < min_size)
 		return -1;
-	/* todo: support interruptible? please check it! */
-	if (wait_for_completion_interruptible_timeout(&nanohub_ipi_rx.isr_comp,
-		timeout) == 0) {
+	wait_ret = wait_for_completion_interruptible_timeout(
+		&nanohub_ipi_rx.isr_comp, timeout);
+	if (wait_ret < 0) {
+		pr_err_ratelimited("%s interrupted (%ld)\n", __func__, wait_ret);
+		return wait_ret;
+	}
+	if (!wait_ret) {
 		ret = 0;	/* return as empty packet */
 	} else {
 		ret = nanohub_ipi_rx.copy_size;
+		if (ret <= 0 || ret > max_length) {
+			pr_err_ratelimited("%s invalid copy_size=%d max=%d\n",
+					   __func__, ret, max_length);
+			return -EIO;
+		}
 		memcpy(rx, g_nanohub_ipi_data->data.comms.rx_buffer, ret);
 		/* send back isr sim */
 		mtk_ipi_scp_isr_sim(ret);

@@ -652,6 +652,34 @@ config ARES_RPMB
 	  with authenticated writes enabled and key programming permanently
 	  blocked.
 
+config ARES_SCP
+	tristate "Xiaomi Ares MT6893 SCP v02 coprocessor driver"
+	depends on ARCH_MEDIATEK
+
+config ARES_SENSORS
+	tristate "Xiaomi Ares MT6893 HF Manager and Nanohub sensorhub driver"
+	depends on ARES_SCP && DRM_ARES_RETAINED
+
+config ARES_GAMEKEY
+	tristate "Xiaomi Ares shoulder triggers and hall switch driver"
+	depends on ARCH_MEDIATEK
+
+config ARES_HAPTIC_AW8697
+	tristate "Xiaomi Ares AW8697 linear resonant actuator haptic driver"
+	depends on I2C
+
+config ARES_PERIPH
+	tristate "Xiaomi Ares MT6893 board peripherals (IRTX, NFC, flashlight, I2C11, AW2028, ET7480, 67W CP)"
+	depends on ARCH_MEDIATEK && I2C
+
+config ARES_CAMERA
+	tristate "Xiaomi Ares MT6893 camera LDO, SENINF, sensors, EEPROM, and VCM drivers"
+	depends on ARCH_MEDIATEK && I2C
+
+config ARES_ISP
+	tristate "Xiaomi Ares MT6893 ISP 6s, MDP/CMDQ, DIP, WPE, CCU, and APUSYS drivers"
+	depends on ARCH_MEDIATEK
+
 source "drivers/misc/c2port/Kconfig"
 source "drivers/misc/eeprom/Kconfig"
 source "drivers/misc/cb710/Kconfig"

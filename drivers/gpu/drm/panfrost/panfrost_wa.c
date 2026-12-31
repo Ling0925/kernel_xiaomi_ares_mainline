@@ -130,8 +130,12 @@ int panfrost_wa_run(struct panfrost_device *pfdev)
 		return -EIO;
 	}
 	wa->runs++;
-	dev_info(pfdev->dev, "3485 complete run=%llu slot=0 as=0 flags=6 shaders=%#llx\n",
-		 wa->runs, io.shaders);
+	if (wa->runs == 1)
+		dev_info(pfdev->dev, "3485 complete run=%llu slot=0 as=0 flags=6 shaders=%#llx\n",
+			 wa->runs, io.shaders);
+	else
+		dev_dbg(pfdev->dev, "3485 complete run=%llu slot=0 as=0 flags=6 shaders=%#llx\n",
+			wa->runs, io.shaders);
 	return 0;
 }
 

@@ -9,6 +9,8 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/of.h>
+#include <linux/of_address.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 
@@ -114,6 +116,70 @@ void panfrost_gpu_amlogic_quirk(struct panfrost_device *pfdev)
 	gpu_write(pfdev, GPU_PWR_OVERRIDE1, 0xfff | (0x20 << 16));
 }
 
+/* MediaTek MT6893 MFG configuration block (g3d_config@13fbf000) registers
+ * used by the vendor 4.14 gpufreq driver on every GPU power transition.
+ */
+#define MT6893_MFGCFG_TIMESTAMP		0x130	/* enable + timer source select */
+#define MT6893_MFGCFG_TIMESTAMP_EN_SOC	0x3	/* bit0 enable, bit1 SoC timer */
+#define MT6893_MFG_QCHANNEL_CON		0xb4
+#define MT6893_MFG_DEBUG_SEL		0x170
+#define MT6893_MFG_DEBUG_TOP		0x178
+
+static void __iomem *panfrost_mt6893_mfgcfg_map(struct panfrost_device *pfdev)
+{
+	struct device_node *np;
+	void __iomem *base;
+
+	np = of_find_compatible_node(NULL, NULL, "xiaomi,ares-mfgcfg");
+	if (!np)
+		return NULL;
+
+	base = of_iomap(np, 0);
+	of_node_put(np);
+	if (!base)
+		dev_warn_once(pfdev->dev, "mt6893: failed to map MFG cfg block\n");
+
+	return base;
+}
+
+void panfrost_gpu_mt6893_quirk(struct panfrost_device *pfdev)
+{
+	void __iomem *mfg = panfrost_mt6893_mfgcfg_map(pfdev);
+
+	if (!mfg)
+		return;
+
+	/* 4.14 mt_gpufreq_set_timestamp(): enable the GPU timestamp counter
+	 * and select the SoC timer as its source. This makes
+	 * GPU_TIMESTAMP_LO/HI count at arch_timer_get_cntfrq(), which is the
+	 * frequency reported through DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP_FREQUENCY.
+	 */
+	writel(MT6893_MFGCFG_TIMESTAMP_EN_SOC, mfg + MT6893_MFGCFG_TIMESTAMP);
+	(void)readl(mfg + MT6893_MFGCFG_TIMESTAMP);
+	iounmap(mfg);
+}
+
+static void panfrost_mt6893_bus_idle(struct panfrost_device *pfdev)
+{
+	void __iomem *mfg = panfrost_mt6893_mfgcfg_map(pfdev);
+	u32 val;
+	int ret;
+
+	if (!mfg)
+		return;
+
+	/* 4.14 mt_gpufreq_check_bus_idle(): wait for MFG bus idle before the
+	 * MFG power domains are turned off.
+	 */
+	writel(0x1, mfg + MT6893_MFG_QCHANNEL_CON);
+	writel(0x3, mfg + MT6893_MFG_DEBUG_SEL);
+	ret = readl_relaxed_poll_timeout(mfg + MT6893_MFG_DEBUG_TOP, val,
+					 val & BIT(2), 10, 10000);
+	if (ret)
+		dev_warn_once(pfdev->dev, "mt6893: MFG bus idle wait timed out\n");
+	iounmap(mfg);
+}
+
 static void panfrost_gpu_init_quirks(struct panfrost_device *pfdev)
 {
 	u32 sc_orig = gpu_read(pfdev, GPU_SHADER_CONFIG);
@@ -170,6 +236,22 @@ static void panfrost_gpu_init_quirks(struct panfrost_device *pfdev)
 
 	if (quirks != jm_orig)
 		gpu_write(pfdev, GPU_JM_CONFIG, quirks);
+
+	/* Mali DDK r32p1 kbase_set_mmu_quirks(): TTRX (G77) and TNAX (G57)
+	 * clear the outstanding read/write limit fields (0 = unlimited) on
+	 * every power-on. Mainline panfrost leaves the reset defaults alone.
+	 */
+	if (panfrost_model_eq(pfdev, 0x9000) ||
+	    panfrost_model_eq(pfdev, 0x9001) ||
+	    panfrost_model_eq(pfdev, 0x9003)) {
+		u32 l2_mmu = gpu_read(pfdev, GPU_L2_MMU_CONFIG);
+		u32 l2_mmu_new = l2_mmu &
+			~(L2_MMU_CONFIG_TTRX_LIMIT_EXTERNAL_READS |
+			  L2_MMU_CONFIG_TTRX_LIMIT_EXTERNAL_WRITES);
+
+		if (l2_mmu_new != l2_mmu)
+			gpu_write(pfdev, GPU_L2_MMU_CONFIG, l2_mmu_new);
+	}
 
 	dev_info_once(pfdev->dev,
 		      "quirks: SHADER_CONFIG %#x->%#x JM_CONFIG %#x->%#x L2_MMU_CONFIG %#x COH_FEAT %#x COH_EN %#x\n",
@@ -479,10 +561,38 @@ int panfrost_gpu_power_on(struct panfrost_device *pfdev)
 	return ret;
 }
 
+/*
+ * TTRX_921: shader core power-off must be preceded by an L2 cache clean.
+ * The Mali DDK r32p1 does this with GPU_COMMAND_CLEAN_INV_CACHES and waits
+ * for CLEAN_CACHES_COMPLETED before writing SHADER_PWROFF.
+ */
+static void panfrost_gpu_clean_caches(struct panfrost_device *pfdev)
+{
+	u32 mask = gpu_read(pfdev, GPU_INT_MASK);
+	u32 val;
+	int ret;
+
+	/* Keep the completion IRQ from consuming the raw status we poll. */
+	gpu_write(pfdev, GPU_INT_MASK, mask & ~GPU_IRQ_CLEAN_CACHES_COMPLETED);
+	gpu_write(pfdev, GPU_INT_CLEAR, GPU_IRQ_CLEAN_CACHES_COMPLETED);
+	gpu_write(pfdev, GPU_CMD, GPU_CMD_CLEAN_INV_CACHES);
+	ret = readl_relaxed_poll_timeout(pfdev->iomem + GPU_INT_RAWSTAT, val,
+					 val & GPU_IRQ_CLEAN_CACHES_COMPLETED,
+					 10, 10000);
+	gpu_write(pfdev, GPU_INT_CLEAR, GPU_IRQ_CLEAN_CACHES_COMPLETED);
+	gpu_write(pfdev, GPU_INT_MASK, mask);
+	if (ret)
+		dev_err(pfdev->dev, "gpu cache clean timed out\n");
+}
+
 void panfrost_gpu_power_off(struct panfrost_device *pfdev)
 {
 	int ret;
 	u32 val;
+
+	if (panfrost_has_hw_issue(pfdev, HW_ISSUE_TTRX_921) &&
+	    gpu_read(pfdev, L2_READY_LO))
+		panfrost_gpu_clean_caches(pfdev);
 
 	gpu_write(pfdev, SHADER_PWROFF_LO, pfdev->features.shader_present);
 	ret = readl_relaxed_poll_timeout(pfdev->iomem + SHADER_PWRTRANS_LO,
@@ -495,6 +605,20 @@ void panfrost_gpu_power_off(struct panfrost_device *pfdev)
 					 val, !val, 1, 2000);
 	if (ret)
 		dev_err(pfdev->dev, "tiler power transition timeout");
+
+	if (panfrost_model_eq(pfdev, 0x9000)) {
+		/*
+		 * ARM Errata 1485982 / GPU2017_1336 WA1 (matches stock
+		 * mali-r32p1 l2_always_on=true on MT6893 Mali-G77 r0p1):
+		 * flush L2 cleanly to DRAM instead of issuing L2_PWROFF_LO,
+		 * then wait for the MFG AXI fabric to go idle before cutting
+		 * BG3D CG and MFG0..6 MTCMOS power domains.
+		 */
+		if (gpu_read(pfdev, L2_READY_LO))
+			panfrost_gpu_clean_caches(pfdev);
+		panfrost_mt6893_bus_idle(pfdev);
+		return;
+	}
 
 	gpu_write(pfdev, L2_PWROFF_LO, pfdev->features.l2_present);
 	ret = readl_poll_timeout(pfdev->iomem + L2_PWRTRANS_LO,

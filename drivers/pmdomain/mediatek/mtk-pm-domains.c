@@ -609,15 +609,30 @@ int mtk_mt6893_md1_source_release(struct device *dev)
 }
 EXPORT_SYMBOL_GPL(mtk_mt6893_md1_source_release);
 
-static int mt6893_md1_attach(struct generic_pm_domain *genpd, struct device *dev)
+static int mt6893_active_wakeup_attach(struct generic_pm_domain *genpd,
+				       struct device *dev)
 {
 	struct scpsys_domain *pd = to_scpsys_domain(genpd);
-	int ret;
+	int ret = 0;
 
-	mutex_lock(&pd->md1_lock);
-	ret = scpsys_mt6893_md1_attach_allowed(pd);
-	mutex_unlock(&pd->md1_lock);
-	return ret;
+	if (MTK_SCPD_CAPS(pd, MTK_SCPD_MT6893_MD1)) {
+		mutex_lock(&pd->md1_lock);
+		ret = scpsys_mt6893_md1_attach_allowed(pd);
+		mutex_unlock(&pd->md1_lock);
+		if (ret)
+			return ret;
+	}
+
+	/*
+	 * Keep active MD1 (5G modem), CONN (Wi-Fi/BT), and AUDIO domains
+	 * powered across s2idle so genpd_finish_suspend() does not cut
+	 * MTCMOS power to running firmware/clocks; runtime PM still powers
+	 * idle/disabled domains off normally.
+	 */
+	if (!device_can_wakeup(dev))
+		device_init_wakeup(dev, true);
+
+	return 0;
 }
 
 static struct
@@ -764,8 +779,10 @@ generic_pm_domain *scpsys_add_one_domain(struct scpsys *scpsys, struct device_no
 
 	pd->genpd.power_off = scpsys_power_off;
 	pd->genpd.power_on = scpsys_power_on;
-	if (MTK_SCPD_CAPS(pd, MTK_SCPD_MT6893_MD1))
-		pd->genpd.attach_dev = mt6893_md1_attach;
+	if (MTK_SCPD_CAPS(pd, MTK_SCPD_MT6893_MD1) ||
+	    (scpsys->soc_data == &mt6893_scpsys_data &&
+	     MTK_SCPD_CAPS(pd, MTK_SCPD_ACTIVE_WAKEUP)))
+		pd->genpd.attach_dev = mt6893_active_wakeup_attach;
 
 	if (MTK_SCPD_CAPS(pd, MTK_SCPD_ACTIVE_WAKEUP))
 		pd->genpd.flags |= GENPD_FLAG_ACTIVE_WAKEUP;

@@ -17,9 +17,10 @@
 #define MT6893_PLL_FMIN		(1500UL * MHZ)
 #define MT6893_INTEGER_BITS	(8)
 
-#define PLL(_id, _name, _reg, _pwr_reg, _en_mask, _flags,		\
-	     _rst_bar_mask, _pcwbits, _pd_reg,				\
-	     _tuner_reg, _tuner_en_reg, _tuner_en_bit, _pcw_reg) {	\
+#define PLL_DIV(_id, _name, _reg, _pwr_reg, _en_mask, _flags,		\
+		 _rst_bar_mask, _pcwbits, _pd_reg,			\
+		 _tuner_reg, _tuner_en_reg, _tuner_en_bit, _pcw_reg,	\
+		 _div_table) {						\
 		.id = _id,						\
 		.name = _name,						\
 		.reg = _reg,						\
@@ -39,9 +40,30 @@
 		.pcw_reg = _pcw_reg,					\
 		.pcw_shift = 0,						\
 		.pcw_chg_reg = 0,					\
+		.div_table = _div_table,				\
 		.en_reg = 0,						\
 		.pll_en_bit = 0,					\
 	}
+
+#define PLL(_id, _name, _reg, _pwr_reg, _en_mask, _flags,		\
+	     _rst_bar_mask, _pcwbits, _pd_reg,				\
+	     _tuner_reg, _tuner_en_reg, _tuner_en_bit, _pcw_reg)	\
+	PLL_DIV(_id, _name, _reg, _pwr_reg, _en_mask, _flags,		\
+		_rst_bar_mask, _pcwbits, _pd_reg,			\
+		_tuner_reg, _tuner_en_reg, _tuner_en_bit, _pcw_reg, NULL)
+
+/*
+ * Stock MT6893 gpufreq_v1 MFGPLL post-divider bands:
+ *   375..950 MHz -> POSDIV /4 (VCO 1500..3800 MHz, zero posdiv switch 451..836 MHz)
+ *   187.5..375 MHz -> POSDIV /8 (VCO 1500..3000 MHz)
+ */
+static const struct mtk_pll_div_table mfgpll_div_table[] = {
+	{ .div = 0, .freq = MT6893_PLL_FMAX },
+	{ .div = 1, .freq = 1900UL * MHZ },
+	{ .div = 2, .freq = 950UL * MHZ },
+	{ .div = 3, .freq = 375UL * MHZ },
+	{ /* sentinel */ }
+};
 
 static const struct mtk_pll_data plls[] = {
 	/*
@@ -70,8 +92,8 @@ static const struct mtk_pll_data plls[] = {
 	    HAVE_RST_BAR, BIT(23), 22, 0x364, 0, 0, 0, 0x364),
 	PLL(CLK_APMIXED_ADSPPLL, "adsppll", 0x370, 0x37c, 0,
 	    0, BIT(0), 22, 0x374, 0, 0, 0, 0x374),
-	PLL(CLK_APMIXED_MFGPLL, "mfgpll", 0x268, 0x274, 0,
-	    0, BIT(0), 22, 0x26c, 0, 0, 0, 0x26c),
+	PLL_DIV(CLK_APMIXED_MFGPLL, "mfgpll", 0x268, 0x274, 0,
+		0, BIT(0), 22, 0x26c, 0, 0, 0, 0x26c, mfgpll_div_table),
 	PLL(CLK_APMIXED_TVDPLL, "tvdpll", 0x380, 0x38c, 0,
 	    0, BIT(0), 22, 0x384, 0, 0, 0, 0x384),
 	PLL(CLK_APMIXED_APLL1, "apll1", 0x318, 0x328, 0,
@@ -85,8 +107,8 @@ static const struct mtk_pll_data plls[] = {
 };
 
 static const struct mtk_pll_data ares_mfg_plls[] = {
-	PLL(0, "mfgpll", 0x268, 0x274, 0,
-	    0, BIT(0), 22, 0x26c, 0, 0, 0, 0x26c),
+	PLL_DIV(0, "mfgpll", 0x268, 0x274, 0,
+		0, BIT(0), 22, 0x26c, 0, 0, 0, 0x26c, mfgpll_div_table),
 	PLL(1, "apll1", 0x318, 0x328, 0,
 	    0, BIT(0), 32, 0x31c, 0x040, 0x00c, 0, 0x320),
 	PLL(2, "apll2", 0x32c, 0x33c, 0,

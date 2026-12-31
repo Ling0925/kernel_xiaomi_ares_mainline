@@ -43,6 +43,7 @@
  */
 
 #include <linux/device.h>
+#include <linux/hex.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/param.h>
@@ -52,11 +53,30 @@
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/of.h>
 
 #include <linux/power/bq27xxx_battery.h>
 
 #define BQ27XXX_MANUFACTURER	"Texas Instruments"
+
+/*
+ * BQ27Z561 vendor extensions ported from the 4.14 bq27z561_fg.c driver
+ * (Xiaomi ares).  These registers are not part of the generic reg map.
+ */
+#define BQ27Z561_REG_CN			0x0c	/* Current() */
+#define BQ27Z561_REG_SOH		0x2e	/* StateOfHealth() */
+#define BQ27Z561_REG_ALT_MAC		0x3e	/* AltManufacturerAccess() */
+#define BQ27Z561_REG_MAC_CHKSUM		0x60	/* MACDataSum() */
+#define BQ27Z561_REG_MAC_LEN		0x61	/* MACDataLen() */
+#define BQ27Z561_MAC_MANU_NAME		0x004c
+#define BQ27Z561_MAC_DEVICE_NAME	0x004a
+#define BQ27Z561_MAC_FASTCHARGE_EN	0x003e
+#define BQ27Z561_MAC_FASTCHARGE_DIS	0x003f
+#define BQ27Z561_DEFAULT_TERM		(-200)
+#define BQ27Z561_DEFAULT_FFC_TERM	(-680)
+#define BQ27Z561_DEFAULT_RECHARGE_VOL	4380
+#define BQ27Z561_LOW_VBAT_CLAMP_MV	3300
 
 /* BQ27XXX Flags */
 #define BQ27XXX_FLAG_DSC	BIT(0)
@@ -834,6 +854,12 @@ static enum power_supply_property bq27z561_props[] = {
 	POWER_SUPPLY_PROP_POWER_AVG,
 	POWER_SUPPLY_PROP_HEALTH,
 	POWER_SUPPLY_PROP_MANUFACTURER,
+	POWER_SUPPLY_PROP_AUTHENTIC,
+	POWER_SUPPLY_PROP_FASTCHARGE_MODE,
+	POWER_SUPPLY_PROP_TERMINATION_CURRENT,
+	POWER_SUPPLY_PROP_FFC_TERMINATION_CURRENT,
+	POWER_SUPPLY_PROP_RECHARGE_VBAT,
+	POWER_SUPPLY_PROP_SOH,
 };
 
 static enum power_supply_property bq28z610_props[] = {
@@ -1218,6 +1244,294 @@ static inline int bq27xxx_write_block(struct bq27xxx_device_info *di, int reg_in
 			di->regs[reg_index], reg_index);
 
 	return ret;
+}
+
+/*
+ * BQ27Z561 vendor extensions (4.14 bq27z561_fg.c parity).
+ *
+ * The 4.14 driver accesses MAC data byte-by-byte (i2c_smbus_read/write_byte_
+ * data per register), so use the single-byte bus accessors here as well.
+ */
+static u8 bq27z561_checksum(const u8 *data, int len)
+{
+	u16 sum = 0;
+	int i;
+
+	for (i = 0; i < len; i++)
+		sum += data[i];
+	sum &= 0xff;
+	return 0xff - sum;
+}
+
+static int bq27z561_write_block(struct bq27xxx_device_info *di, u8 reg,
+				const u8 *data, int len)
+{
+	int i, ret;
+
+	if (!di->bus.write)
+		return -EOPNOTSUPP;
+	for (i = 0; i < len; i++) {
+		ret = di->bus.write(di, reg + i, data[i], true);
+		if (ret < 0)
+			return ret;
+	}
+	return 0;
+}
+
+static int bq27z561_read_block(struct bq27xxx_device_info *di, u8 reg,
+			       u8 *data, int len)
+{
+	int i, ret;
+
+	if (!di->bus.read)
+		return -EOPNOTSUPP;
+	for (i = 0; i < len; i++) {
+		ret = di->bus.read(di, reg + i, true);
+		if (ret < 0)
+			return ret;
+		data[i] = ret;
+	}
+	return 0;
+}
+
+static int bq27z561_mac_read_block(struct bq27xxx_device_info *di, u16 cmd,
+				   u8 *buf, int len)
+{
+	u8 t_buf[36], cksum, t_len;
+	int ret, i;
+
+	if (len > 32)
+		return -EINVAL;
+	t_buf[0] = (u8)cmd;
+	t_buf[1] = (u8)(cmd >> 8);
+	ret = bq27z561_write_block(di, BQ27Z561_REG_ALT_MAC, t_buf, 2);
+	if (ret < 0)
+		return ret;
+	BQ27XXX_MSLEEP(4);
+	ret = bq27z561_read_block(di, BQ27Z561_REG_ALT_MAC, t_buf, 36);
+	if (ret < 0)
+		return ret;
+	cksum = t_buf[34];
+	t_len = t_buf[35];
+	if (t_len < 4 || t_len > 36)
+		return -EIO;
+	if (bq27z561_checksum(t_buf, t_len - 2) != cksum)
+		return -EIO;
+	for (i = 0; i < len; i++)
+		buf[i] = t_buf[i + 2];
+	return 0;
+}
+
+static int bq27z561_mac_write_block(struct bq27xxx_device_info *di, u16 cmd,
+				    const u8 *data, u8 len)
+{
+	u8 t_buf[34], tail[2];
+	int ret, i;
+
+	if (len > 32)
+		return -EINVAL;
+	t_buf[0] = (u8)cmd;
+	t_buf[1] = (u8)(cmd >> 8);
+	for (i = 0; i < len; i++)
+		t_buf[i + 2] = data[i];
+	ret = bq27z561_write_block(di, BQ27Z561_REG_ALT_MAC, t_buf, len + 2);
+	if (ret < 0)
+		return ret;
+	tail[0] = bq27z561_checksum(t_buf, len + 2);
+	tail[1] = len + 4;
+	return bq27z561_write_block(di, BQ27Z561_REG_MAC_CHKSUM, tail, 2);
+}
+
+static int __bq27z561_set_fastcharge_mode(struct bq27xxx_device_info *di,
+					  bool enable)
+{
+	u8 data[2] = { enable ? 1 : 0, 0 };
+	int ret;
+
+	ret = bq27z561_mac_write_block(di,
+			enable ? BQ27Z561_MAC_FASTCHARGE_EN :
+				 BQ27Z561_MAC_FASTCHARGE_DIS,
+			data, sizeof(data));
+	if (ret < 0) {
+		dev_dbg(di->dev, "failed to %s fastcharge mode: %d\n",
+			enable ? "enable" : "disable", ret);
+		return ret;
+	}
+	di->fast_mode = enable;
+	return 0;
+}
+
+int bq27z561_set_fastcharge_mode(struct bq27xxx_device_info *di, bool enable)
+{
+	int ret;
+
+	if (di->chip != BQ27Z561)
+		return -EOPNOTSUPP;
+	mutex_lock(&di->lock);
+	ret = __bq27z561_set_fastcharge_mode(di, enable);
+	mutex_unlock(&di->lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(bq27z561_set_fastcharge_mode);
+
+static int bq27z561_parse_hex_digest(const char *buf, size_t count, u8 *out)
+{
+	size_t len = count;
+	int hi, lo, i;
+
+	while (len && (buf[len - 1] == '\0' || buf[len - 1] == '\n' ||
+		       buf[len - 1] == '\r' || buf[len - 1] == ' ' ||
+		       buf[len - 1] == '\t'))
+		len--;
+	if (len != BQ27Z561_BATTERY_DIGEST_LEN * 2)
+		return -EINVAL;
+	for (i = 0; i < BQ27Z561_BATTERY_DIGEST_LEN; i++) {
+		hi = hex_to_bin(buf[2 * i]);
+		lo = hex_to_bin(buf[2 * i + 1]);
+		if (hi < 0 || lo < 0)
+			return -EINVAL;
+		out[i] = (hi << 4) | lo;
+	}
+	return 0;
+}
+
+/*
+ * SHA-256 challenge/response authentication against the BQ27Z561, matching
+ * 4.14 fg_sha256_auth():
+ *  1-2. write 0x00 to AltManufacturerAccess (0x3E, 0x3F)
+ *  3.   write the 32-byte challenge to MACData 0x40..0x5F
+ *  4.   write checksum (0xFF - sum) to 0x60
+ *  5.   write length 0x24 to 0x61
+ *  6.   wait 300 ms and read the 32-byte digest from 0x40..0x5F
+ */
+int bq27z561_verify_digest(struct bq27xxx_device_info *di,
+			   const char *hex, size_t count)
+{
+	u8 challenge[BQ27Z561_BATTERY_DIGEST_LEN];
+	u8 zero[2] = { 0, 0 };
+	u8 checksum, mac_len = 0x24;
+	int ret;
+
+	if (di->chip != BQ27Z561)
+		return -EOPNOTSUPP;
+	ret = bq27z561_parse_hex_digest(hex, count, challenge);
+	if (ret)
+		return ret;
+
+	mutex_lock(&di->lock);
+	ret = bq27z561_write_block(di, BQ27Z561_REG_ALT_MAC, zero, 2);
+	if (ret < 0)
+		goto out;
+	BQ27XXX_MSLEEP(2);
+	ret = bq27z561_write_block(di, BQ27Z561_REG_ALT_MAC + 2, challenge,
+				   BQ27Z561_BATTERY_DIGEST_LEN);
+	if (ret < 0)
+		goto out;
+	checksum = bq27z561_checksum(challenge, BQ27Z561_BATTERY_DIGEST_LEN);
+	ret = bq27z561_write_block(di, BQ27Z561_REG_MAC_CHKSUM, &checksum, 1);
+	if (ret < 0)
+		goto out;
+	ret = bq27z561_write_block(di, BQ27Z561_REG_MAC_LEN, &mac_len, 1);
+	if (ret < 0)
+		goto out;
+	BQ27XXX_MSLEEP(300);
+	ret = bq27z561_read_block(di, BQ27Z561_REG_ALT_MAC + 2, di->digest,
+				  BQ27Z561_BATTERY_DIGEST_LEN);
+out:
+	mutex_unlock(&di->lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(bq27z561_verify_digest);
+
+int bq27z561_get_digest_hex(struct bq27xxx_device_info *di, char *buf)
+{
+	if (di->chip != BQ27Z561)
+		return -EOPNOTSUPP;
+	mutex_lock(&di->lock);
+	bin2hex(buf, di->digest, BQ27Z561_BATTERY_DIGEST_LEN);
+	mutex_unlock(&di->lock);
+	return BQ27Z561_BATTERY_DIGEST_LEN * 2;
+}
+EXPORT_SYMBOL_GPL(bq27z561_get_digest_hex);
+
+static int bq27z561_read_soh(struct bq27xxx_device_info *di,
+			     union power_supply_propval *val)
+{
+	int soh;
+
+	if (!di->bus.read)
+		return -EOPNOTSUPP;
+	soh = di->bus.read(di, BQ27Z561_REG_SOH, false);
+	if (soh < 0) {
+		dev_dbg(di->dev, "error reading state of health: %d\n", soh);
+		return soh;
+	}
+	val->intval = soh;
+	return 0;
+}
+
+static int bq27z561_manu_char_to_value(u8 val, int base, int step)
+{
+	int index = 0;
+
+	if (val > '0' && val < '9')
+		index = val - '0';
+	else if (val > 'A' && val < 'Z')
+		index = val - 'A' + 10;
+	else if (val > 'a' && val < 'z')
+		index = val - 'a' + 36;
+	return base + index * step;
+}
+
+static void bq27z561_get_manufacture_data(struct bq27xxx_device_info *di)
+{
+	u8 t_buf[32] = {0};
+	u8 data[32] = {0};
+	int ret;
+
+	di->term_current = BQ27Z561_DEFAULT_TERM;
+	di->ffc_term_current = BQ27Z561_DEFAULT_FFC_TERM;
+	di->recharge_vol = BQ27Z561_DEFAULT_RECHARGE_VOL;
+
+	ret = bq27z561_mac_read_block(di, BQ27Z561_MAC_MANU_NAME, t_buf,
+				      sizeof(t_buf));
+	if (ret < 0 || strncmp(t_buf, "MI", 2)) {
+		dev_dbg(di->dev, "no Xiaomi battery manufacturer data: %d\n",
+			ret);
+		return;
+	}
+
+	if (t_buf[2] == '4') {
+		ret = bq27z561_mac_read_block(di, BQ27Z561_MAC_DEVICE_NAME, data,
+					      sizeof(data));
+		if (ret >= 0 && !strncmp(data, "NFG1000A", 8))
+			strscpy(di->vendor_name, "NFG1000A");
+		else if (ret >= 0 && !strncmp(data, "NFG1000B", 8))
+			strscpy(di->vendor_name, "NFG1000B");
+		else
+			strscpy(di->vendor_name, "UNKNOWN");
+	} else if (t_buf[2] == 'C') {
+		strscpy(di->vendor_name, "bq27z561");
+	} else {
+		strscpy(di->vendor_name, "UNKNOWN");
+	}
+
+	di->term_current = bq27z561_manu_char_to_value(t_buf[6], 30, 5);
+	di->recharge_vol = bq27z561_manu_char_to_value(t_buf[7], 4200, 5);
+	di->ffc_term_current = bq27z561_manu_char_to_value(t_buf[8], 400, 20);
+}
+
+static void bq27z561_init_vendor(struct bq27xxx_device_info *di)
+{
+	u32 val;
+
+	bq27z561_get_manufacture_data(di);
+	if (di->dev->of_node &&
+	    !of_property_read_u32(di->dev->of_node, "bq,recharge-voltage",
+				  &val) && val)
+		di->recharge_vol = val;
+	/* 4.14 calls fg_set_fastcharge_mode(bq, false) in probe */
+	__bq27z561_set_fastcharge_mode(di, false);
 }
 
 static int bq27xxx_battery_seal(struct bq27xxx_device_info *di)
@@ -1912,17 +2226,50 @@ static int bq27xxx_battery_current_and_status(
 	return 0;
 }
 
+static void bq27xxx_battery_changed(struct bq27xxx_device_info *di)
+{
+	power_supply_changed(di->bat);
+	if (di->bat_bms)
+		power_supply_changed(di->bat_bms);
+}
+
 static void bq27xxx_battery_update_unlocked(struct bq27xxx_device_info *di)
 {
 	union power_supply_propval status = di->last_status;
 	struct bq27xxx_reg_cache cache = {0, };
 	bool has_singe_flag = di->opts & BQ27XXX_O_ZERO;
 
+	if (di->suspended)
+		return;
+
 	cache.flags = bq27xxx_read(di, BQ27XXX_REG_FLAGS, has_singe_flag);
 	if (di->chip == BQ27000 && (cache.flags & 0xff) == 0xff)
 		cache.flags = -ENODEV; /* bq27000 hdq read error */
+
+	/*
+	 * If the I2C adapter is suspended (-ESHUTDOWN) or momentarily busy,
+	 * preserve the last valid gauge cache instead of reporting battery
+	 * absent to userspace during s2idle transitions.
+	 */
+	if (cache.flags == -ESHUTDOWN || cache.flags == -EAGAIN)
+		goto rearm;
+
+	if (cache.flags < 0 && di->chip == BQ27Z561) {
+		di->i2c_err_cnt++;
+		if (di->cache.flags >= 0 && di->i2c_err_cnt < 3) {
+			dev_warn_ratelimited(di->dev,
+					     "transient flags read err %d (%u/3), keeping cached state\n",
+					     cache.flags, di->i2c_err_cnt);
+			goto rearm;
+		}
+	}
+
 	if (cache.flags >= 0) {
+		di->i2c_err_cnt = 0;
 		cache.capacity = bq27xxx_battery_read_soc(di);
+		if (cache.capacity < 0 && di->chip == BQ27Z561 &&
+		    di->cache.capacity >= 0)
+			cache.capacity = di->cache.capacity;
 
 		/*
 		 * On gauges with signed current reporting the current must be
@@ -1936,7 +2283,7 @@ static void bq27xxx_battery_update_unlocked(struct bq27xxx_device_info *di)
 	    (di->cache.flags != cache.flags) ||
 	    (di->last_status.intval != status.intval)) {
 		di->last_status.intval = status.intval;
-		power_supply_changed(di->bat);
+		bq27xxx_battery_changed(di);
 	}
 
 	if (memcmp(&di->cache, &cache, sizeof(cache)) != 0)
@@ -1944,7 +2291,8 @@ static void bq27xxx_battery_update_unlocked(struct bq27xxx_device_info *di)
 
 	di->last_update = jiffies;
 
-	if (!di->removed && poll_interval > 0)
+rearm:
+	if (!di->removed && !di->suspended && poll_interval > 0)
 		mod_delayed_work(system_percpu_wq, &di->work, poll_interval * HZ);
 }
 
@@ -2132,6 +2480,30 @@ static int bq27xxx_battery_get_property(struct power_supply *psy,
 		bq27xxx_battery_update_unlocked(di);
 	mutex_unlock(&di->lock);
 
+	/* Cached 4.14 vendor properties work even if the gauge is busy */
+	if (di->chip == BQ27Z561) {
+		switch (psp) {
+		case POWER_SUPPLY_PROP_AUTHENTIC:
+			val->intval = di->authentic;
+			return 0;
+		case POWER_SUPPLY_PROP_FASTCHARGE_MODE:
+			val->intval = di->fast_mode;
+			return 0;
+		case POWER_SUPPLY_PROP_TERMINATION_CURRENT:
+			val->intval = di->term_current;
+			return 0;
+		case POWER_SUPPLY_PROP_FFC_TERMINATION_CURRENT:
+			/* 4.14: manu_info[FFC_TERMINATION].data * 90 / 100 * -1 */
+			val->intval = -(di->ffc_term_current * 90 / 100);
+			return 0;
+		case POWER_SUPPLY_PROP_RECHARGE_VBAT:
+			val->intval = di->recharge_vol;
+			return 0;
+		default:
+			break;
+		}
+	}
+
 	if (psp != POWER_SUPPLY_PROP_PRESENT && di->cache.flags < 0)
 		return di->cache.flags;
 
@@ -2149,6 +2521,18 @@ static int bq27xxx_battery_get_property(struct power_supply *psy,
 		ret = bq27xxx_battery_current_and_status(di, val, NULL, NULL);
 		break;
 	case POWER_SUPPLY_PROP_CAPACITY:
+		if (di->chip == BQ27Z561 && di->cache.capacity == 0) {
+			int vbat = bq27xxx_read(di, BQ27XXX_REG_VOLT, false);
+
+			/*
+			 * 4.14 shutdown-delay behaviour: keep 1% while VBAT is
+			 * above 3.3 V so userspace can shut down cleanly.
+			 */
+			if (vbat > BQ27Z561_LOW_VBAT_CLAMP_MV) {
+				val->intval = 1;
+				break;
+			}
+		}
 		ret = bq27xxx_simple_value(di->cache.capacity, val);
 		break;
 	case POWER_SUPPLY_PROP_CAPACITY_LEVEL:
@@ -2211,6 +2595,11 @@ static int bq27xxx_battery_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_MANUFACTURER:
 		val->strval = BQ27XXX_MANUFACTURER;
 		break;
+	case POWER_SUPPLY_PROP_SOH:
+		if (di->chip != BQ27Z561)
+			return -EINVAL;
+		ret = bq27z561_read_soh(di, val);
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -2218,9 +2607,45 @@ static int bq27xxx_battery_get_property(struct power_supply *psy,
 	return ret;
 }
 
+static int bq27xxx_battery_set_property(struct power_supply *psy,
+					enum power_supply_property psp,
+					const union power_supply_propval *val)
+{
+	struct bq27xxx_device_info *di = power_supply_get_drvdata(psy);
+
+	if (di->chip != BQ27Z561)
+		return -EINVAL;
+
+	switch (psp) {
+	case POWER_SUPPLY_PROP_AUTHENTIC:
+		di->authentic = !!val->intval;
+		dev_dbg(di->dev, "battery authentic=%d\n", di->authentic);
+		bq27xxx_battery_changed(di);
+		return 0;
+	case POWER_SUPPLY_PROP_FASTCHARGE_MODE:
+		return bq27z561_set_fastcharge_mode(di, !!val->intval);
+	default:
+		return -EINVAL;
+	}
+}
+
+static int bq27xxx_battery_property_is_writeable(struct power_supply *psy,
+						 enum power_supply_property psp)
+{
+	struct bq27xxx_device_info *di = power_supply_get_drvdata(psy);
+
+	if (di->chip != BQ27Z561)
+		return 0;
+	return psp == POWER_SUPPLY_PROP_AUTHENTIC ||
+	       psp == POWER_SUPPLY_PROP_FASTCHARGE_MODE;
+}
+
 static void bq27xxx_external_power_changed(struct power_supply *psy)
 {
 	struct bq27xxx_device_info *di = power_supply_get_drvdata(psy);
+
+	if (READ_ONCE(di->suspended))
+		return;
 
 	/* After charger plug in/out wait 0.5s for things to stabilize */
 	mod_delayed_work(system_percpu_wq, &di->work, HZ / 2);
@@ -2246,6 +2671,9 @@ int bq27xxx_battery_setup(struct bq27xxx_device_info *di)
 	di->dm_regs    = bq27xxx_chip_data[di->chip].dm_regs;
 	di->opts       = bq27xxx_chip_data[di->chip].opts;
 
+	if (di->chip == BQ27Z561)
+		bq27z561_init_vendor(di);
+
 	psy_desc = devm_kzalloc(di->dev, sizeof(*psy_desc), GFP_KERNEL);
 	if (!psy_desc)
 		return -ENOMEM;
@@ -2255,12 +2683,41 @@ int bq27xxx_battery_setup(struct bq27xxx_device_info *di)
 	psy_desc->properties = bq27xxx_chip_data[di->chip].props;
 	psy_desc->num_properties = bq27xxx_chip_data[di->chip].props_size;
 	psy_desc->get_property = bq27xxx_battery_get_property;
+	psy_desc->set_property = bq27xxx_battery_set_property;
+	psy_desc->property_is_writeable = bq27xxx_battery_property_is_writeable;
 	psy_desc->external_power_changed = bq27xxx_external_power_changed;
 
 	di->bat = devm_power_supply_register(di->dev, psy_desc, &psy_cfg);
 	if (IS_ERR(di->bat))
 		return dev_err_probe(di->dev, PTR_ERR(di->bat),
 				     "failed to register battery\n");
+
+	if (di->chip == BQ27Z561) {
+		struct power_supply_config bms_cfg = {
+			.drv_data = di,
+			.no_wakeup_source = true,
+		};
+		struct power_supply_desc *bms_desc;
+
+		/*
+		 * 4.14 bq27z561_fg registers its power_supply as "bms";
+		 * Android vendor userspace (batterysecret, init.rc) expects
+		 * /sys/class/power_supply/bms/authentic.  Keep the mainline
+		 * "bq27z561-0" device as the primary supply and register a
+		 * "bms" alias backed by the same fuel gauge state.
+		 */
+		bms_desc = devm_kmemdup(di->dev, psy_desc, sizeof(*bms_desc),
+					GFP_KERNEL);
+		if (!bms_desc)
+			return -ENOMEM;
+		bms_desc->name = "bms";
+		bms_desc->no_thermal = true;
+		di->bat_bms = devm_power_supply_register(di->dev, bms_desc,
+							 &bms_cfg);
+		if (IS_ERR(di->bat_bms))
+			return dev_err_probe(di->dev, PTR_ERR(di->bat_bms),
+					     "failed to register bms alias\n");
+	}
 
 	bq27xxx_battery_settings(di);
 	bq27xxx_battery_update(di);
@@ -2293,7 +2750,11 @@ static int bq27xxx_battery_suspend(struct device *dev)
 {
 	struct bq27xxx_device_info *di = dev_get_drvdata(dev);
 
-	cancel_delayed_work(&di->work);
+	mutex_lock(&di->lock);
+	WRITE_ONCE(di->suspended, true);
+	mutex_unlock(&di->lock);
+
+	cancel_delayed_work_sync(&di->work);
 	return 0;
 }
 
@@ -2301,7 +2762,13 @@ static int bq27xxx_battery_resume(struct device *dev)
 {
 	struct bq27xxx_device_info *di = dev_get_drvdata(dev);
 
-	schedule_delayed_work(&di->work, 0);
+	mutex_lock(&di->lock);
+	WRITE_ONCE(di->suspended, false);
+	mutex_unlock(&di->lock);
+
+	if (!di->removed && poll_interval > 0)
+		mod_delayed_work(system_percpu_wq, &di->work,
+				 msecs_to_jiffies(200));
 	return 0;
 }
 #endif /* CONFIG_PM_SLEEP */

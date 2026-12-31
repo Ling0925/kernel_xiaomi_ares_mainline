@@ -183,6 +183,18 @@ struct panfrost_device {
 	struct panfrost_devfreq pfdevfreq;
 
 	struct {
+		atomic64_t suspend_ok;
+		atomic64_t suspend_ebusy;
+		atomic64_t resume_ok;
+		atomic64_t resume_err;
+		atomic64_t job_get;
+		atomic64_t job_put;
+		atomic64_t df_get;
+		atomic64_t df_put;
+		int last_resume_err;
+	} pm_stats;
+
+	struct {
 		atomic_t use_count;
 		spinlock_t lock;
 	} cycle_counter;

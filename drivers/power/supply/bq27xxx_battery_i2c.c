@@ -10,11 +10,59 @@
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
+#include <linux/sysfs.h>
 #include <linux/unaligned.h>
 
 #include <linux/power/bq27xxx_battery.h>
 
 static DEFINE_IDA(battery_id);
+
+/*
+ * BQ27Z561 vendor sysfs ABI used by /vendor/bin/batterysecret:
+ *  - verify_digest: write 64 hex chars (32-byte challenge), read back
+ *    64 lowercase hex chars (32-byte SHA-256 digest), no newline (4.14 ABI).
+ *  - vendor_name: decoded cell supplier string ("NFG1000A"/"NFG1000B"/...)
+ */
+static ssize_t verify_digest_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	struct bq27xxx_device_info *di = dev_get_drvdata(dev);
+
+	return bq27z561_get_digest_hex(di, buf);
+}
+
+static ssize_t verify_digest_store(struct device *dev,
+				   struct device_attribute *attr,
+				   const char *buf, size_t count)
+{
+	struct bq27xxx_device_info *di = dev_get_drvdata(dev);
+	int ret;
+
+	ret = bq27z561_verify_digest(di, buf, count);
+	if (ret)
+		return ret;
+	return count;
+}
+static DEVICE_ATTR(verify_digest, 0660, verify_digest_show, verify_digest_store);
+
+static ssize_t vendor_name_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct bq27xxx_device_info *di = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%s\n", di->vendor_name);
+}
+static DEVICE_ATTR_RO(vendor_name);
+
+static struct attribute *bq27z561_i2c_attrs[] = {
+	&dev_attr_verify_digest.attr,
+	&dev_attr_vendor_name.attr,
+	NULL,
+};
+
+static const struct attribute_group bq27z561_i2c_attr_group = {
+	.attrs = bq27z561_i2c_attrs,
+};
 
 static irqreturn_t bq27xxx_battery_irq_handler_thread(int irq, void *data)
 {
@@ -196,6 +244,17 @@ static int bq27xxx_battery_i2c_probe(struct i2c_client *client)
 	schedule_delayed_work(&di->work, 60 * HZ);
 
 	i2c_set_clientdata(client, di);
+
+	if (id->driver_data == BQ27Z561) {
+		ret = devm_device_add_group(&client->dev,
+					    &bq27z561_i2c_attr_group);
+		if (ret) {
+			dev_err(&client->dev,
+				"Unable to create sysfs attributes: %d\n", ret);
+			bq27xxx_battery_teardown(di);
+			return ret;
+		}
+	}
 
 	if (client->irq) {
 		ret = request_threaded_irq(client->irq,

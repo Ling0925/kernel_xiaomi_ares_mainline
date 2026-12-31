@@ -196,6 +196,16 @@
 #define L2_MMU_CONFIG_3BIT_LIMIT_EXTERNAL_WRITES_SHIFT	15
 #define L2_MMU_CONFIG_3BIT_LIMIT_EXTERNAL_WRITES	(0x7 << L2_MMU_CONFIG_LIMIT_EXTERNAL_WRITES_SHIFT)
 
+/* TTRX (Mali-G77) and TNAX (Mali-G57) use wider outstanding-transaction
+ * limit fields than the older 3-bit G76/G31 layout: 6 bits for reads
+ * (bits 12:7) and 5 bits for writes (bits 17:13). A value of zero means
+ * "no limit". Matches Mali DDK r32p1 mali_kbase_l2_mmu_config.c.
+ */
+#define L2_MMU_CONFIG_TTRX_LIMIT_EXTERNAL_READS_SHIFT	7
+#define L2_MMU_CONFIG_TTRX_LIMIT_EXTERNAL_READS		GENMASK(12, 7)
+#define L2_MMU_CONFIG_TTRX_LIMIT_EXTERNAL_WRITES_SHIFT	13
+#define L2_MMU_CONFIG_TTRX_LIMIT_EXTERNAL_WRITES	GENMASK(17, 13)
+
 /* SHADER_CONFIG register */
 #define SC_ALT_COUNTERS			BIT(3)
 #define SC_OVERRIDE_FWD_PIXEL_KILL	BIT(4)

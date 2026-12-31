@@ -764,7 +764,7 @@ static int panfrost_probe(struct platform_device *pdev)
 	pm_runtime_set_active(pfdev->dev);
 	pm_runtime_mark_last_busy(pfdev->dev);
 	pm_runtime_enable(pfdev->dev);
-	pm_runtime_set_autosuspend_delay(pfdev->dev, 50); /* ~3 frames */
+	pm_runtime_set_autosuspend_delay(pfdev->dev, 100); /* avoids 24/30fps bounce */
 	pm_runtime_use_autosuspend(pfdev->dev);
 
 	/*
@@ -835,8 +835,48 @@ static ssize_t profiling_store(struct device *dev,
 
 static DEVICE_ATTR_RW(profiling);
 
+static ssize_t pm_diag_show(struct device *dev,
+			    struct device_attribute *attr, char *buf)
+{
+	struct panfrost_device *pfdev = dev_get_drvdata(dev);
+	u64 now_ns = ktime_get_mono_fast_ns();
+	u64 last_busy = READ_ONCE(dev->power.last_busy);
+	s64 busy_ago_ms = (s64)(now_ns - last_busy) / NSEC_PER_MSEC;
+
+	return sysfs_emit(buf,
+		"usage=%d child=%d dis=%d err=%d st=%d auto=%d delay=%d "
+		"busy_ago_ms=%lld susp=%lld ebusy=%lld res=%lld res_err=%lld(%d) "
+		"job_gp=%lld/%lld df_gp=%lld/%lld df_busy=%d "
+		"cred=%d,%d,%d hw=%d\n",
+		atomic_read(&dev->power.usage_count),
+		atomic_read(&dev->power.child_count),
+		dev->power.disable_depth,
+		dev->power.runtime_error,
+		dev->power.runtime_status,
+		dev->power.use_autosuspend ? 1 : 0,
+		dev->power.autosuspend_delay,
+		busy_ago_ms,
+		(long long)atomic64_read(&pfdev->pm_stats.suspend_ok),
+		(long long)atomic64_read(&pfdev->pm_stats.suspend_ebusy),
+		(long long)atomic64_read(&pfdev->pm_stats.resume_ok),
+		(long long)atomic64_read(&pfdev->pm_stats.resume_err),
+		pfdev->pm_stats.last_resume_err,
+		(long long)atomic64_read(&pfdev->pm_stats.job_get),
+		(long long)atomic64_read(&pfdev->pm_stats.job_put),
+		(long long)atomic64_read(&pfdev->pm_stats.df_get),
+		(long long)atomic64_read(&pfdev->pm_stats.df_put),
+		pfdev->pfdevfreq.busy_count,
+		panfrost_job_credit_count(pfdev, 0),
+		panfrost_job_credit_count(pfdev, 1),
+		panfrost_job_credit_count(pfdev, 2),
+		READ_ONCE(pfdev->hw_state));
+}
+
+static DEVICE_ATTR_RO(pm_diag);
+
 static struct attribute *panfrost_attrs[] = {
 	&dev_attr_profiling.attr,
+	&dev_attr_pm_diag.attr,
 	NULL,
 };
 
@@ -929,6 +969,7 @@ static const struct panfrost_compatible mediatek_mt6893_data = {
 	.supply_names = default_supplies,
 	.num_pm_domains = ARRAY_SIZE(mt6893_pm_domains),
 	.pm_domain_names = mt6893_pm_domains,
+	.vendor_quirk = panfrost_gpu_mt6893_quirk,
 	.gpu_quirks = BIT(GPU_QUIRK_FORCE_AARCH64_PGTABLE),
 };
 

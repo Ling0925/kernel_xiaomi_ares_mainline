@@ -94,4 +94,18 @@ int scp_awake_lock(void *_scp_id);
 int scp_awake_unlock(void *_scp_id);
 void scp_wdt_reset(enum scp_core_id cpu_id);
 
+/* Direct mailbox channel IPI helpers (e.g. SCP ultrasound) */
+typedef int (*mbox_pin_cb_t)(unsigned int ipi_id, void *prdata,
+			     void *data, unsigned int len);
+
+#define ARES_IPI_OUT_AUDIO_ULTRA_SND_0		26
+#define ARES_IPI_IN_AUDIO_ULTRA_SND_ACK_0	27
+#define ARES_IPI_IN_AUDIO_ULTRA_SND_0		28
+#define ARES_PIN_OUT_SIZE_AUDIO_ULTRA_SND_0	9
+
+int ares_ipi_register(unsigned int chan_id, mbox_pin_cb_t cb,
+		      void *prdata, void *msg);
+int ares_ipi_send_chan(unsigned int chan_id, void *data,
+		       int len_slots, int timeout_ms);
+
 #endif /* __ARES_SCP_H__ */

@@ -435,7 +435,34 @@ static int panfrost_device_runtime_resume(struct device *dev)
 	struct panfrost_device *pfdev = dev_get_drvdata(dev);
 	int ret;
 
-	if (pfdev->comp->pm_features & BIT(GPU_PM_RT)) {
+	if (panfrost_model_eq(pfdev, 0x9000)) {
+		if (pfdev->pfdevfreq.opp_of_table_added) {
+			unsigned long freq = READ_ONCE(pfdev->pfdevfreq.current_frequency);
+			struct dev_pm_opp *opp;
+
+			if (!freq)
+				freq = 350000000UL;
+			opp = dev_pm_opp_find_freq_ceil(dev, &freq);
+			if (IS_ERR(opp))
+				opp = dev_pm_opp_find_freq_floor(dev, &freq);
+			if (!IS_ERR(opp)) {
+				ret = dev_pm_opp_set_opp(dev, opp);
+				dev_pm_opp_put(opp);
+				if (ret)
+					return ret;
+			}
+		}
+
+		/*
+		 * MT6893 MFGCFG (0x13fbf000) loses BG3D ungate and async CG
+		 * settings whenever MFG1 MTCMOS powers down; ares_mfg_ops
+		 * restores them in .prepare(), so run clk_prepare_enable()
+		 * before panfrost_device_reset() touches GPU registers.
+		 */
+		ret = clk_prepare_enable(pfdev->clock);
+		if (ret)
+			goto err_mt6893_clk;
+	} else if (pfdev->comp->pm_features & BIT(GPU_PM_RT)) {
 		ret = reset_control_deassert(pfdev->rstc);
 		if (ret)
 			return ret;
@@ -455,10 +482,20 @@ static int panfrost_device_runtime_resume(struct device *dev)
 	if (ret)
 		goto err_reset;
 	panfrost_devfreq_resume(pfdev);
+	atomic64_inc(&pfdev->pm_stats.resume_ok);
 
 	return 0;
 
 err_reset:
+	atomic64_inc(&pfdev->pm_stats.resume_err);
+	pfdev->pm_stats.last_resume_err = ret;
+	if (panfrost_model_eq(pfdev, 0x9000)) {
+		clk_disable_unprepare(pfdev->clock);
+err_mt6893_clk:
+		if (pfdev->pfdevfreq.opp_of_table_added)
+			dev_pm_opp_set_opp(dev, NULL);
+		return ret;
+	}
 	if ((pfdev->comp->pm_features & BIT(GPU_PM_RT)) && pfdev->bus_clock)
 		clk_disable(pfdev->bus_clock);
 err_bus_clk:
@@ -474,12 +511,10 @@ static int panfrost_device_runtime_suspend(struct device *dev)
 {
 	struct panfrost_device *pfdev = dev_get_drvdata(dev);
 
-	/* Keep L2 powered until the G77 921/1336 shutdown contract is verified. */
-	if (panfrost_model_eq(pfdev, 0x9000))
+	if (!panfrost_job_is_idle(pfdev)) {
+		atomic64_inc(&pfdev->pm_stats.suspend_ebusy);
 		return -EBUSY;
-
-	if (!panfrost_job_is_idle(pfdev))
-		return -EBUSY;
+	}
 
 	panfrost_devfreq_suspend(pfdev);
 	panfrost_job_suspend_irq(pfdev);
@@ -487,7 +522,16 @@ static int panfrost_device_runtime_suspend(struct device *dev)
 	panfrost_gpu_suspend_irq(pfdev);
 	panfrost_gpu_power_off(pfdev);
 
-	if (pfdev->comp->pm_features & BIT(GPU_PM_RT)) {
+	if (panfrost_model_eq(pfdev, 0x9000)) {
+		/*
+		 * Gate BG3D while MFG1 is still powered and release our OPP
+		 * regulator vote so scpsys MFG0..6 power-off can also shut
+		 * down MFGPLL, VGPU (MT6315 VBUCK1), and VSRAM_GPU.
+		 */
+		clk_disable_unprepare(pfdev->clock);
+		if (pfdev->pfdevfreq.opp_of_table_added)
+			dev_pm_opp_set_opp(dev, NULL);
+	} else if (pfdev->comp->pm_features & BIT(GPU_PM_RT)) {
 		if (pfdev->bus_clock)
 			clk_disable(pfdev->bus_clock);
 
@@ -495,6 +539,7 @@ static int panfrost_device_runtime_suspend(struct device *dev)
 		reset_control_assert(pfdev->rstc);
 	}
 
+	atomic64_inc(&pfdev->pm_stats.suspend_ok);
 	return 0;
 }
 

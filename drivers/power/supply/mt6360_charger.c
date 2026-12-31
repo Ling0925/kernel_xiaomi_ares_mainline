@@ -3,18 +3,22 @@
  * Copyright (c) 2021 MediaTek Inc.
  */
 
+#include <linux/delay.h>
 #include <linux/devm-helpers.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
+#include <linux/kstrtox.h>
 #include <linux/linear_range.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/power/mt6360_charger.h>
 #include <linux/power_supply.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/regulator/driver.h>
+#include <linux/sysfs.h>
 
 #define MT6360_PMU_CHG_CTRL1	0x311
 #define MT6360_PMU_CHG_CTRL2	0x312
@@ -26,6 +30,10 @@
 #define MT6360_PMU_CHG_CTRL8	0x318
 #define MT6360_PMU_CHG_CTRL9	0x319
 #define MT6360_PMU_CHG_CTRL10	0x31A
+#define MT6360_PMU_CHG_CTRL12	0x31C
+#define MT6360_PMU_CHG_CTRL13	0x31D
+#define MT6360_PMU_CHG_CTRL14	0x31E
+#define MT6360_PMU_CHG_CTRL16	0x320
 #define MT6360_PMU_DEVICE_TYPE	0x322
 #define MT6360_PMU_USB_STATUS1	0x327
 #define MT6360_PMU_CHG_STAT	0x34A
@@ -35,11 +43,19 @@
 /* MT6360_PMU_CHG_CTRL1 */
 #define MT6360_FSLP_SHFT	(3)
 #define MT6360_FSLP_MASK	BIT(MT6360_FSLP_SHFT)
+#define MT6360_HZ_SHFT		(2)
+#define MT6360_HZ_MASK		BIT(MT6360_HZ_SHFT)
 #define MT6360_OPA_MODE_SHFT	(0)
 #define MT6360_OPA_MODE_MASK	BIT(MT6360_OPA_MODE_SHFT)
 /* MT6360_PMU_CHG_CTRL2 */
+#define MT6360_BYPASS_MODE_SHFT	(5)
+#define MT6360_BYPASS_MODE_MASK	BIT(MT6360_BYPASS_MODE_SHFT)
+#define MT6360_TE_EN_SHFT	(4)
+#define MT6360_TE_EN_MASK	BIT(MT6360_TE_EN_SHFT)
 #define MT6360_IINLMTSEL_SHFT	(2)
 #define MT6360_IINLMTSEL_MASK	GENMASK(3, 2)
+#define MT6360_CHG_EN_SHFT	(0)
+#define MT6360_CHG_EN_MASK	BIT(MT6360_CHG_EN_SHFT)
 /* MT6360_PMU_CHG_CTRL3 */
 #define MT6360_IAICR_SHFT	(2)
 #define MT6360_IAICR_MASK	GENMASK(7, 2)
@@ -50,8 +66,8 @@
 /* MT6360_PMU_CHG_CTRL5 */
 #define MT6360_VOBST_MASK	GENMASK(7, 2)
 /* MT6360_PMU_CHG_CTRL6 */
-#define MT6360_VMIVR_SHFT      (1)
-#define MT6360_VMIVR_MASK      GENMASK(7, 1)
+#define MT6360_VMIVR_SHFT	(1)
+#define MT6360_VMIVR_MASK	GENMASK(7, 1)
 /* MT6360_PMU_CHG_CTRL7 */
 #define MT6360_ICHG_SHFT	(2)
 #define MT6360_ICHG_MASK	GENMASK(7, 2)
@@ -61,8 +77,16 @@
 /* MT6360_PMU_CHG_CTRL9 */
 #define MT6360_IEOC_SHFT	(4)
 #define MT6360_IEOC_MASK	GENMASK(7, 4)
+#define MT6360_EOC_EN_MASK	BIT(3)
 /* MT6360_PMU_CHG_CTRL10 */
 #define MT6360_OTG_OC_MASK	GENMASK(3, 0)
+/* MT6360_PMU_CHG_CTRL13 */
+#define MT6360_CHG_WDT_EN_MASK	BIT(7)
+/* MT6360_PMU_CHG_CTRL14 */
+#define MT6360_RG_AICC_ONCE_MASK	BIT(2)
+/* MT6360_PMU_CHG_CTRL16 */
+#define MT6360_AICC_VTH_SHFT	(1)
+#define MT6360_AICC_VTH_MASK	GENMASK(7, 1)
 /* MT6360_PMU_DEVICE_TYPE */
 #define MT6360_USBCHGEN_MASK	BIT(7)
 /* MT6360_PMU_USB_STATUS1 */
@@ -102,6 +126,13 @@
 #define MT6360_IEOC_MIN		100000
 #define MT6360_IEOC_MAX		850000
 #define MT6360_IEOC_STEP	50000
+/* AICC_VTH tracks MIVR + 200 mV (4.14) */
+#define MT6360_AICC_VTH_OFS	200000
+#define MT6360_AICC_VTH_MIN	3900000
+#define MT6360_AICC_VTH_STEP	100000
+/* uA, ICHG ramp target for the 4.14 vsys-overshoot workaround */
+#define MT6360_ICHG_RAMP_UA	500000
+#define MT6360_ICHG_RAMP_SEL	((MT6360_ICHG_RAMP_UA - MT6360_ICHG_MIN) / MT6360_ICHG_STEP)
 
 enum {
 	MT6360_RANGE_VMIVR,
@@ -122,6 +153,26 @@ static const struct linear_range mt6360_chg_range[MT6360_RANGE_MAX] = {
 	LINEAR_RANGE_IDX(MT6360_RANGE_IEOC, 100000, 0, 0x0F, 50000),
 };
 
+/* BC1.2 / safe input+charge current profiles (4.14 mtk_switch_charging) */
+enum mt6360_chg_profile {
+	MT6360_PROFILE_SAFE = 0,
+	MT6360_PROFILE_SDP,
+	MT6360_PROFILE_CDP,
+	MT6360_PROFILE_DCP,
+};
+
+struct mt6360_chg_profile_cfg {
+	u32 aicr_ua;
+	u32 ichg_ua;
+};
+
+static const struct mt6360_chg_profile_cfg mt6360_chg_profiles[] = {
+	[MT6360_PROFILE_SAFE] = { 500000, 500000 },
+	[MT6360_PROFILE_SDP]  = { 500000, 500000 },
+	[MT6360_PROFILE_CDP]  = { 1500000, 1500000 },
+	[MT6360_PROFILE_DCP]  = { 2000000, 2500000 },
+};
+
 struct mt6360_chg_info {
 	struct device *dev;
 	struct regmap *regmap;
@@ -134,6 +185,12 @@ struct mt6360_chg_info {
 	bool bc12_en;
 	int psy_usb_type;
 	struct work_struct chrdet_work;
+	/* Charger switch state and policy ownership */
+	bool hz_enabled;
+	bool chg_enabled;
+	bool te_enabled;
+	bool policy_override;
+	u32 saved_ichg_ua;
 };
 
 enum mt6360_iinlmtsel {
@@ -155,7 +212,7 @@ enum mt6360_pmu_chg_type {
 };
 
 static int mt6360_get_chrdet_ext_stat(struct mt6360_chg_info *mci,
-					     bool *pwr_rdy)
+				      bool *pwr_rdy)
 {
 	int ret;
 	unsigned int regval;
@@ -180,18 +237,44 @@ static int mt6360_charger_get_online(struct mt6360_chg_info *mci,
 	return 0;
 }
 
+static int mt6360_charger_charging_allowed(struct mt6360_chg_info *mci,
+					   bool *allowed)
+{
+	unsigned int ctrl1, ctrl2;
+	int ret;
+
+	ret = regmap_read(mci->regmap, MT6360_PMU_CHG_CTRL1, &ctrl1);
+	if (ret < 0)
+		return ret;
+	ret = regmap_read(mci->regmap, MT6360_PMU_CHG_CTRL2, &ctrl2);
+	if (ret < 0)
+		return ret;
+	*allowed = !(ctrl1 & (MT6360_FSLP_MASK | MT6360_HZ_MASK)) &&
+		   (ctrl2 & MT6360_CHG_EN_MASK);
+	return 0;
+}
+
 static int mt6360_charger_get_status(struct mt6360_chg_info *mci,
 				     union power_supply_propval *val)
 {
 	int status, ret;
 	unsigned int regval;
-	bool pwr_rdy;
+	bool pwr_rdy, allowed;
 
 	ret = mt6360_get_chrdet_ext_stat(mci, &pwr_rdy);
 	if (ret < 0)
 		return ret;
 	if (!pwr_rdy) {
 		status = POWER_SUPPLY_STATUS_DISCHARGING;
+		goto out;
+	}
+
+	ret = mt6360_charger_charging_allowed(mci, &allowed);
+	if (ret < 0)
+		return ret;
+	if (!allowed) {
+		/* VBUS present but charging is inhibited in hardware */
+		status = POWER_SUPPLY_STATUS_NOT_CHARGING;
 		goto out;
 	}
 
@@ -224,7 +307,23 @@ static int mt6360_charger_get_charge_type(struct mt6360_chg_info *mci,
 {
 	int type, ret;
 	unsigned int regval;
+	bool pwr_rdy, allowed;
 	u8 chg_stat;
+
+	ret = mt6360_get_chrdet_ext_stat(mci, &pwr_rdy);
+	if (ret < 0)
+		return ret;
+	if (!pwr_rdy) {
+		val->intval = POWER_SUPPLY_CHARGE_TYPE_NONE;
+		return 0;
+	}
+	ret = mt6360_charger_charging_allowed(mci, &allowed);
+	if (ret < 0)
+		return ret;
+	if (!allowed) {
+		val->intval = POWER_SUPPLY_CHARGE_TYPE_NONE;
+		return 0;
+	}
 
 	ret = regmap_read(mci->regmap, MT6360_PMU_CHG_STAT, &regval);
 	if (ret < 0)
@@ -250,8 +349,7 @@ static int mt6360_charger_get_charge_type(struct mt6360_chg_info *mci,
 	return 0;
 }
 
-static int mt6360_charger_get_ichg(struct mt6360_chg_info *mci,
-				   union power_supply_propval *val)
+static int mt6360_charger_read_ichg(struct mt6360_chg_info *mci, u32 *ua)
 {
 	int ret;
 	u32 sel, value;
@@ -261,6 +359,18 @@ static int mt6360_charger_get_ichg(struct mt6360_chg_info *mci,
 		return ret;
 	sel = (sel & MT6360_ICHG_MASK) >> MT6360_ICHG_SHFT;
 	ret = linear_range_get_value(&mt6360_chg_range[MT6360_RANGE_ICHG], sel, &value);
+	if (!ret)
+		*ua = value;
+	return ret;
+}
+
+static int mt6360_charger_get_ichg(struct mt6360_chg_info *mci,
+				   union power_supply_propval *val)
+{
+	u32 value;
+	int ret;
+
+	ret = mt6360_charger_read_ichg(mci, &value);
 	if (!ret)
 		val->intval = value;
 	return ret;
@@ -360,87 +470,219 @@ static int mt6360_charger_get_ieoc(struct mt6360_chg_info *mci,
 	return ret;
 }
 
-static int mt6360_charger_set_online(struct mt6360_chg_info *mci,
-				     const union power_supply_propval *val)
+static int mt6360_charger_get_charge_behaviour(struct mt6360_chg_info *mci,
+					       union power_supply_propval *val)
 {
-	u8 force_sleep = val->intval ? 0 : 1;
+	bool allowed;
+	int ret;
 
-	return regmap_update_bits(mci->regmap,
-				  MT6360_PMU_CHG_CTRL1,
-				  MT6360_FSLP_MASK,
-				  force_sleep << MT6360_FSLP_SHFT);
+	ret = mt6360_charger_charging_allowed(mci, &allowed);
+	if (ret)
+		return ret;
+	val->intval = allowed ? POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO :
+				POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE;
+	return 0;
 }
 
-static int mt6360_charger_set_ichg(struct mt6360_chg_info *mci,
-				   const union power_supply_propval *val)
+static int mt6360_charger_write_aicr(struct mt6360_chg_info *mci, u32 ua)
 {
 	u32 sel;
 
-	linear_range_get_selector_within(&mt6360_chg_range[MT6360_RANGE_ICHG], val->intval, &sel);
-	return regmap_update_bits(mci->regmap,
-				  MT6360_PMU_CHG_CTRL7,
-				  MT6360_ICHG_MASK,
-				  sel << MT6360_ICHG_SHFT);
+	linear_range_get_selector_within(&mt6360_chg_range[MT6360_RANGE_AICR], ua, &sel);
+	return regmap_update_bits(mci->regmap, MT6360_PMU_CHG_CTRL3,
+				  MT6360_IAICR_MASK, sel << MT6360_IAICR_SHFT);
 }
 
-static int mt6360_charger_set_cv(struct mt6360_chg_info *mci,
-				 const union power_supply_propval *val)
+static int mt6360_charger_write_ichg(struct mt6360_chg_info *mci, u32 ua)
 {
 	u32 sel;
 
-	linear_range_get_selector_within(&mt6360_chg_range[MT6360_RANGE_VOREG], val->intval, &sel);
-	return regmap_update_bits(mci->regmap,
-				  MT6360_PMU_CHG_CTRL4,
-				  MT6360_VOREG_MASK,
-				  sel << MT6360_VOREG_SHFT);
+	linear_range_get_selector_within(&mt6360_chg_range[MT6360_RANGE_ICHG], ua, &sel);
+	mci->saved_ichg_ua = 0;
+	return regmap_update_bits(mci->regmap, MT6360_PMU_CHG_CTRL7,
+				  MT6360_ICHG_MASK, sel << MT6360_ICHG_SHFT);
 }
 
-static int mt6360_charger_set_aicr(struct mt6360_chg_info *mci,
-				   const union power_supply_propval *val)
+static int mt6360_charger_write_voreg(struct mt6360_chg_info *mci, u32 uv)
 {
 	u32 sel;
 
-	linear_range_get_selector_within(&mt6360_chg_range[MT6360_RANGE_AICR], val->intval, &sel);
-	return regmap_update_bits(mci->regmap,
-				  MT6360_PMU_CHG_CTRL3,
-				  MT6360_IAICR_MASK,
-				  sel << MT6360_IAICR_SHFT);
+	linear_range_get_selector_within(&mt6360_chg_range[MT6360_RANGE_VOREG], uv, &sel);
+	return regmap_update_bits(mci->regmap, MT6360_PMU_CHG_CTRL4,
+				  MT6360_VOREG_MASK, sel << MT6360_VOREG_SHFT);
 }
 
-static int mt6360_charger_set_mivr(struct mt6360_chg_info *mci,
-				   const union power_supply_propval *val)
+static int mt6360_charger_write_mivr(struct mt6360_chg_info *mci, u32 uv)
+{
+	u32 sel, aicc_vth;
+	int ret;
+
+	linear_range_get_selector_within(&mt6360_chg_range[MT6360_RANGE_VMIVR], uv, &sel);
+	/* 4.14 tracks MIVR with AICC_VTH = MIVR + 200mV (CHG_CTRL16) */
+	aicc_vth = MT6360_VMIVR_MIN + sel * MT6360_VMIVR_STEP + MT6360_AICC_VTH_OFS;
+	if (aicc_vth > MT6360_VMIVR_MAX)
+		aicc_vth = MT6360_VMIVR_MAX;
+	ret = regmap_update_bits(mci->regmap, MT6360_PMU_CHG_CTRL16,
+				 MT6360_AICC_VTH_MASK,
+				 ((aicc_vth - MT6360_AICC_VTH_MIN) /
+				  MT6360_AICC_VTH_STEP) << MT6360_AICC_VTH_SHFT);
+	if (ret)
+		return ret;
+	return regmap_update_bits(mci->regmap, MT6360_PMU_CHG_CTRL6,
+				  MT6360_VMIVR_MASK, sel << MT6360_VMIVR_SHFT);
+}
+
+static int mt6360_charger_write_iprechg(struct mt6360_chg_info *mci, u32 ua)
 {
 	u32 sel;
 
-	linear_range_get_selector_within(&mt6360_chg_range[MT6360_RANGE_VMIVR], val->intval, &sel);
-	return regmap_update_bits(mci->regmap,
-				  MT6360_PMU_CHG_CTRL3,
-				  MT6360_VMIVR_MASK,
-				  sel << MT6360_VMIVR_SHFT);
+	linear_range_get_selector_within(&mt6360_chg_range[MT6360_RANGE_IPREC], ua, &sel);
+	return regmap_update_bits(mci->regmap, MT6360_PMU_CHG_CTRL8,
+				  MT6360_IPREC_MASK, sel << MT6360_IPREC_SHFT);
 }
 
-static int mt6360_charger_set_iprechg(struct mt6360_chg_info *mci,
-				      const union power_supply_propval *val)
+static int mt6360_charger_write_ieoc(struct mt6360_chg_info *mci, u32 ua)
 {
 	u32 sel;
 
-	linear_range_get_selector_within(&mt6360_chg_range[MT6360_RANGE_IPREC], val->intval, &sel);
-	return regmap_update_bits(mci->regmap,
-				  MT6360_PMU_CHG_CTRL8,
-				  MT6360_IPREC_MASK,
-				  sel << MT6360_IPREC_SHFT);
+	linear_range_get_selector_within(&mt6360_chg_range[MT6360_RANGE_IEOC], ua, &sel);
+	return regmap_update_bits(mci->regmap, MT6360_PMU_CHG_CTRL9,
+				  MT6360_IEOC_MASK, sel << MT6360_IEOC_SHFT);
 }
 
-static int mt6360_charger_set_ieoc(struct mt6360_chg_info *mci,
-				   const union power_supply_propval *val)
+static int mt6360_charger_write_hz(struct mt6360_chg_info *mci, bool enable)
 {
-	u32 sel;
+	int ret;
 
-	linear_range_get_selector_within(&mt6360_chg_range[MT6360_RANGE_IEOC], val->intval, &sel);
-	return regmap_update_bits(mci->regmap,
-				  MT6360_PMU_CHG_CTRL9,
-				  MT6360_IEOC_MASK,
-				  sel << MT6360_IEOC_SHFT);
+	ret = regmap_update_bits(mci->regmap, MT6360_PMU_CHG_CTRL1,
+				 MT6360_HZ_MASK,
+				 enable ? MT6360_HZ_MASK : 0);
+	if (!ret)
+		mci->hz_enabled = enable;
+	return ret;
+}
+
+static int mt6360_charger_write_te(struct mt6360_chg_info *mci, bool enable)
+{
+	int ret;
+
+	ret = regmap_update_bits(mci->regmap, MT6360_PMU_CHG_CTRL2,
+				 MT6360_TE_EN_MASK,
+				 enable ? MT6360_TE_EN_MASK : 0);
+	if (!ret)
+		mci->te_enabled = enable;
+	return ret;
+}
+
+static int mt6360_charger_write_chg_enable(struct mt6360_chg_info *mci,
+					   bool enable)
+{
+	int ret;
+
+	if (!enable && mci->chg_enabled) {
+		u32 ichg_ua = 0;
+
+		ret = mt6360_charger_read_ichg(mci, &ichg_ua);
+		if (ret)
+			return ret;
+		if (ichg_ua > MT6360_ICHG_RAMP_UA) {
+			/*
+			 * 4.14 vsys overshoot workaround: step ICHG down to
+			 * 500 mA and wait before disabling the buck.
+			 */
+			ret = regmap_update_bits(mci->regmap,
+						 MT6360_PMU_CHG_CTRL7,
+						 MT6360_ICHG_MASK,
+						 MT6360_ICHG_RAMP_SEL <<
+						 MT6360_ICHG_SHFT);
+			if (ret)
+				return ret;
+			mdelay((ichg_ua - MT6360_ICHG_RAMP_UA) / 50000 * 2);
+			mci->saved_ichg_ua = ichg_ua;
+		}
+	} else if (enable && mci->saved_ichg_ua) {
+		u32 saved = mci->saved_ichg_ua;
+
+		mci->saved_ichg_ua = 0;
+		ret = mt6360_charger_write_ichg(mci, saved);
+		if (ret)
+			return ret;
+	}
+
+	ret = regmap_update_bits(mci->regmap, MT6360_PMU_CHG_CTRL2,
+				 MT6360_CHG_EN_MASK,
+				 enable ? MT6360_CHG_EN_MASK : 0);
+	if (ret)
+		return ret;
+	ret = regmap_update_bits(mci->regmap, MT6360_PMU_CHG_CTRL2,
+				 MT6360_BYPASS_MODE_MASK, 0);
+	if (ret)
+		return ret;
+	mci->chg_enabled = enable;
+	return 0;
+}
+
+static enum mt6360_chg_profile mt6360_usb_type_to_profile(int usb_type)
+{
+	switch (usb_type) {
+	case POWER_SUPPLY_USB_TYPE_DCP:
+		return MT6360_PROFILE_DCP;
+	case POWER_SUPPLY_USB_TYPE_CDP:
+		return MT6360_PROFILE_CDP;
+	case POWER_SUPPLY_USB_TYPE_SDP:
+		return MT6360_PROFILE_SDP;
+	default:
+		return MT6360_PROFILE_SAFE;
+	}
+}
+
+/*
+ * Program VOREG/MIVR and the profile's AICR/ICHG, then the charging switches.
+ * Caller must hold mci->chgdet_lock.
+ */
+static int mt6360_charger_apply_profile(struct mt6360_chg_info *mci,
+					enum mt6360_chg_profile profile,
+					bool attached)
+{
+	const struct mt6360_chg_profile_cfg *cfg = &mt6360_chg_profiles[profile];
+	int ret;
+
+	/* Set CV before enabling termination/charging (4.14 plug_in order) */
+	ret = mt6360_charger_write_voreg(mci, MT6360_CHG_VOREG_SAFE_UV);
+	if (ret)
+		return ret;
+	ret = mt6360_charger_write_mivr(mci, MT6360_CHG_MIVR_SAFE_UV);
+	if (ret)
+		return ret;
+	ret = mt6360_charger_write_aicr(mci, cfg->aicr_ua);
+	if (ret)
+		return ret;
+	ret = mt6360_charger_write_ichg(mci, cfg->ichg_ua);
+	if (ret)
+		return ret;
+	ret = mt6360_charger_write_hz(mci, false);
+	if (ret)
+		return ret;
+	ret = mt6360_charger_write_te(mci, attached);
+	if (ret)
+		return ret;
+	return mt6360_charger_write_chg_enable(mci, true);
+}
+
+/* Caller must hold mci->chgdet_lock. */
+static int mt6360_charger_restore_defaults(struct mt6360_chg_info *mci)
+{
+	bool pwr_rdy;
+	int ret;
+
+	ret = mt6360_get_chrdet_ext_stat(mci, &pwr_rdy);
+	if (ret)
+		return ret;
+	if (pwr_rdy)
+		return mt6360_charger_apply_profile(mci,
+				mt6360_usb_type_to_profile(mci->psy_usb_type),
+				true);
+	return mt6360_charger_apply_profile(mci, MT6360_PROFILE_SAFE, false);
 }
 
 static int mt6360_charger_get_property(struct power_supply *psy,
@@ -459,6 +701,9 @@ static int mt6360_charger_get_property(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_TYPE:
 		ret = mt6360_charger_get_charge_type(mci, val);
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		ret = mt6360_charger_get_charge_behaviour(mci, val);
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
 		ret = mt6360_charger_get_ichg(mci, val);
@@ -500,31 +745,82 @@ static int mt6360_charger_set_property(struct power_supply *psy,
 	struct mt6360_chg_info *mci = power_supply_get_drvdata(psy);
 	int ret;
 
+	mutex_lock(&mci->chgdet_lock);
 	switch (psp) {
 	case POWER_SUPPLY_PROP_ONLINE:
-		ret = mt6360_charger_set_online(mci, val);
+		ret = regmap_update_bits(mci->regmap, MT6360_PMU_CHG_CTRL1,
+					 MT6360_FSLP_MASK,
+					 (val->intval ? 0 : 1) << MT6360_FSLP_SHFT);
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
-		ret = mt6360_charger_set_ichg(mci, val);
+		if (val->intval < 0) {
+			ret = -EINVAL;
+			break;
+		}
+		mci->policy_override = true;
+		ret = mt6360_charger_write_ichg(mci, val->intval);
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
-		ret = mt6360_charger_set_cv(mci, val);
+		if (val->intval < 0) {
+			ret = -EINVAL;
+			break;
+		}
+		mci->policy_override = true;
+		ret = mt6360_charger_write_voreg(mci, val->intval);
 		break;
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
-		ret = mt6360_charger_set_aicr(mci, val);
+		if (val->intval < 0) {
+			ret = -EINVAL;
+			break;
+		}
+		mci->policy_override = true;
+		ret = mt6360_charger_write_aicr(mci, val->intval);
 		break;
 	case POWER_SUPPLY_PROP_INPUT_VOLTAGE_LIMIT:
-		ret = mt6360_charger_set_mivr(mci, val);
+		if (val->intval < 0) {
+			ret = -EINVAL;
+			break;
+		}
+		mci->policy_override = true;
+		ret = mt6360_charger_write_mivr(mci, val->intval);
 		break;
 	case POWER_SUPPLY_PROP_PRECHARGE_CURRENT:
-		ret = mt6360_charger_set_iprechg(mci, val);
+		if (val->intval < 0) {
+			ret = -EINVAL;
+			break;
+		}
+		ret = mt6360_charger_write_iprechg(mci, val->intval);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT:
-		ret = mt6360_charger_set_ieoc(mci, val);
+		if (val->intval < 0) {
+			ret = -EINVAL;
+			break;
+		}
+		ret = mt6360_charger_write_ieoc(mci, val->intval);
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		switch (val->intval) {
+		case POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO:
+			ret = mt6360_charger_write_hz(mci, false);
+			if (!ret)
+				ret = mt6360_charger_write_chg_enable(mci, true);
+			break;
+		case POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE:
+			ret = mt6360_charger_write_hz(mci, false);
+			if (!ret)
+				ret = mt6360_charger_write_chg_enable(mci, false);
+			break;
+		default:
+			ret = -EOPNOTSUPP;
+			break;
+		}
 		break;
 	default:
 		ret = -EINVAL;
 	}
+	mutex_unlock(&mci->chgdet_lock);
+	if (!ret && psp != POWER_SUPPLY_PROP_ONLINE)
+		power_supply_changed(psy);
 	return ret;
 }
 
@@ -533,6 +829,7 @@ static int mt6360_charger_property_is_writeable(struct power_supply *psy,
 {
 	switch (psp) {
 	case POWER_SUPPLY_PROP_ONLINE:
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
@@ -549,6 +846,7 @@ static enum power_supply_property mt6360_charger_properties[] = {
 	POWER_SUPPLY_PROP_ONLINE,
 	POWER_SUPPLY_PROP_STATUS,
 	POWER_SUPPLY_PROP_CHARGE_TYPE,
+	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
@@ -562,6 +860,8 @@ static enum power_supply_property mt6360_charger_properties[] = {
 
 static const struct power_supply_desc mt6360_charger_desc = {
 	.type			= POWER_SUPPLY_TYPE_USB,
+	.charge_behaviours	= BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
+				  BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE),
 	.properties		= mt6360_charger_properties,
 	.num_properties		= ARRAY_SIZE(mt6360_charger_properties),
 	.get_property		= mt6360_charger_get_property,
@@ -603,6 +903,7 @@ static irqreturn_t mt6360_pmu_attach_i_handler(int irq, void *data)
 	int ret;
 	unsigned int usb_status;
 	int last_usb_type;
+	bool notify = false;
 
 	mutex_lock(&mci->chgdet_lock);
 	if (!mci->bc12_en) {
@@ -646,6 +947,20 @@ static irqreturn_t mt6360_pmu_attach_i_handler(int irq, void *data)
 
 	dev_dbg(mci->dev, "Received attach interrupt, chg_type = %d\n", mci->psy_usb_type);
 	if (last_usb_type != mci->psy_usb_type)
+		notify = true;
+
+	/* Apply the BC1.2 current profile unless a policy manager owns limits */
+	if (!mci->policy_override) {
+		ret = mt6360_charger_apply_profile(mci,
+				mt6360_usb_type_to_profile(mci->psy_usb_type),
+				true);
+		if (ret)
+			dev_warn(mci->dev, "Failed to apply BC1.2 profile: %d\n",
+				 ret);
+		else
+			notify = true;
+	}
+	if (notify)
 		power_supply_changed(mci->psy);
 out:
 	mutex_unlock(&mci->chgdet_lock);
@@ -669,16 +984,38 @@ static void mt6360_handle_chrdet_ext_evt(struct mt6360_chg_info *mci)
 	dev_dbg(mci->dev, "Received vbus interrupt, pwr_rdy = %d\n", pwr_rdy);
 	if (!pwr_rdy) {
 		mci->psy_usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+		mci->bc12_en = false;
+		mci->policy_override = false;
+		ret = regmap_update_bits(mci->regmap, MT6360_PMU_DEVICE_TYPE,
+					 MT6360_USBCHGEN_MASK, 0);
+		if (ret < 0)
+			goto out;
+		/* Restore safe defaults so a replug always starts safe */
+		ret = mt6360_charger_apply_profile(mci, MT6360_PROFILE_SAFE,
+						   false);
+		if (ret)
+			dev_warn(mci->dev, "Failed to restore safe defaults: %d\n",
+				 ret);
 		power_supply_changed(mci->psy);
-
+		goto out;
 	}
-	ret = regmap_update_bits(mci->regmap,
-				 MT6360_PMU_DEVICE_TYPE,
-				 MT6360_USBCHGEN_MASK,
-				 pwr_rdy ? MT6360_USBCHGEN_MASK : 0);
+
+	/*
+	 * VBUS present: this also covers probe with a charger already plugged
+	 * in.  Apply the safe profile before BC1.2 detection completes.
+	 */
+	if (!mci->policy_override) {
+		ret = mt6360_charger_apply_profile(mci, MT6360_PROFILE_SAFE,
+						   true);
+		if (ret)
+			dev_warn(mci->dev, "Failed to apply safe profile: %d\n",
+				 ret);
+	}
+	ret = regmap_update_bits(mci->regmap, MT6360_PMU_DEVICE_TYPE,
+				 MT6360_USBCHGEN_MASK, MT6360_USBCHGEN_MASK);
 	if (ret < 0)
 		goto out;
-	mci->bc12_en = pwr_rdy;
+	mci->bc12_en = true;
 out:
 	mutex_unlock(&mci->chgdet_lock);
 }
@@ -773,8 +1110,309 @@ static int mt6360_chg_init_setting(struct mt6360_chg_info *mci)
 	if (ret)
 		return dev_err_probe(mci->dev, ret,
 				     "%s: Failed to config otg oc to 3A\n", __func__);
+	/*
+	 * Disable the charger watchdog: 4.14 disables it during init to save
+	 * ~1 mA and re-enables it on plug-in, but mainline has no WDT kicker
+	 * thread, so keep it off to avoid a watchdog-induced charge stop.
+	 */
+	ret = regmap_update_bits(mci->regmap, MT6360_PMU_CHG_CTRL13,
+				 MT6360_CHG_WDT_EN_MASK, 0);
+	if (ret)
+		return dev_err_probe(mci->dev, ret,
+				     "%s: Failed to disable wdt\n", __func__);
+	/* 4.14 en_eoc = true: EOC termination based on IEOC */
+	ret = regmap_update_bits(mci->regmap, MT6360_PMU_CHG_CTRL9,
+				 MT6360_EOC_EN_MASK, MT6360_EOC_EN_MASK);
+	if (ret)
+		return dev_err_probe(mci->dev, ret,
+				     "%s: Failed to enable eoc\n", __func__);
+	/* 4.14 aicc_once = true (AICC runs once per plug-in, uses AICC_VTH) */
+	ret = regmap_update_bits(mci->regmap, MT6360_PMU_CHG_CTRL14,
+				 MT6360_RG_AICC_ONCE_MASK,
+				 MT6360_RG_AICC_ONCE_MASK);
+	if (ret)
+		return dev_err_probe(mci->dev, ret,
+				     "%s: Failed to set aicc_once\n", __func__);
+	/* Termination is enabled on VBUS attach (4.14 plug_in) */
+	ret = mt6360_charger_write_te(mci, false);
+	if (ret)
+		return dev_err_probe(mci->dev, ret,
+				     "%s: Failed to disable te\n", __func__);
+	/*
+	 * Safe boot defaults: 500 mA in, 500 mA charge, 4.45 V CV, 4.5 V MIVR,
+	 * charging enabled, HZ off.  Prevents the empty-battery bootloop where
+	 * the MT6360 reset default (AICR ~500 mA, ICHG ~2 A, no MIVR headroom)
+	 * collapses VBUS during bootanimation before userspace sets limits.
+	 */
+	ret = mt6360_charger_apply_profile(mci, MT6360_PROFILE_SAFE, false);
+	if (ret)
+		return dev_err_probe(mci->dev, ret,
+				     "%s: Failed to apply safe profile\n", __func__);
 	return 0;
 }
+
+static ssize_t hz_enable_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	struct mt6360_chg_info *mci = dev_get_drvdata(dev);
+	bool enable;
+	int ret;
+
+	ret = mt6360_charger_get_hz_enable(mci->psy, &enable);
+	if (ret)
+		return ret;
+	return sysfs_emit(buf, "%d\n", enable);
+}
+
+static ssize_t hz_enable_store(struct device *dev,
+			       struct device_attribute *attr, const char *buf,
+			       size_t count)
+{
+	struct mt6360_chg_info *mci = dev_get_drvdata(dev);
+	bool enable;
+	int ret;
+
+	ret = kstrtobool(buf, &enable);
+	if (ret)
+		return ret;
+	ret = mt6360_charger_set_hz_enable(mci->psy, enable);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(hz_enable);
+
+static ssize_t chg_enable_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct mt6360_chg_info *mci = dev_get_drvdata(dev);
+	bool enable;
+	int ret;
+
+	ret = mt6360_charger_get_chg_enable(mci->psy, &enable);
+	if (ret)
+		return ret;
+	return sysfs_emit(buf, "%d\n", enable);
+}
+
+static ssize_t chg_enable_store(struct device *dev,
+				struct device_attribute *attr, const char *buf,
+				size_t count)
+{
+	struct mt6360_chg_info *mci = dev_get_drvdata(dev);
+	bool enable;
+	int ret;
+
+	ret = kstrtobool(buf, &enable);
+	if (ret)
+		return ret;
+	ret = mt6360_charger_set_chg_enable(mci->psy, enable);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(chg_enable);
+
+static ssize_t te_enable_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	struct mt6360_chg_info *mci = dev_get_drvdata(dev);
+	bool enable;
+	int ret;
+
+	ret = mt6360_charger_get_te_enable(mci->psy, &enable);
+	if (ret)
+		return ret;
+	return sysfs_emit(buf, "%d\n", enable);
+}
+
+static ssize_t te_enable_store(struct device *dev,
+			       struct device_attribute *attr, const char *buf,
+			       size_t count)
+{
+	struct mt6360_chg_info *mci = dev_get_drvdata(dev);
+	bool enable;
+	int ret;
+
+	ret = kstrtobool(buf, &enable);
+	if (ret)
+		return ret;
+	ret = mt6360_charger_set_te_enable(mci->psy, enable);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(te_enable);
+
+static struct attribute *mt6360_chg_attrs[] = {
+	&dev_attr_hz_enable.attr,
+	&dev_attr_chg_enable.attr,
+	&dev_attr_te_enable.attr,
+	NULL,
+};
+
+static const struct attribute_group mt6360_chg_attr_group = {
+	.attrs = mt6360_chg_attrs,
+};
+
+static struct mt6360_chg_info *mt6360_psy_to_info(struct power_supply *psy)
+{
+	if (!psy || !psy->desc || strcmp(psy->desc->name, MT6360_CHG_PSY_NAME))
+		return NULL;
+	return power_supply_get_drvdata(psy);
+}
+
+struct power_supply *mt6360_charger_get_psy(void)
+{
+	return power_supply_get_by_name(MT6360_CHG_PSY_NAME);
+}
+EXPORT_SYMBOL_GPL(mt6360_charger_get_psy);
+
+int mt6360_charger_set_policy(struct power_supply *psy,
+			      const struct mt6360_chg_policy *policy)
+{
+	struct mt6360_chg_info *mci = mt6360_psy_to_info(psy);
+	int ret = 0;
+
+	if (!mci || !policy)
+		return -EINVAL;
+
+	mutex_lock(&mci->chgdet_lock);
+	if (policy->aicr_ua) {
+		ret = mt6360_charger_write_aicr(mci, policy->aicr_ua);
+		if (ret)
+			goto out;
+	}
+	if (policy->ichg_ua) {
+		ret = mt6360_charger_write_ichg(mci, policy->ichg_ua);
+		if (ret)
+			goto out;
+	}
+	if (policy->voreg_uv) {
+		ret = mt6360_charger_write_voreg(mci, policy->voreg_uv);
+		if (ret)
+			goto out;
+	}
+	if (policy->mivr_uv) {
+		ret = mt6360_charger_write_mivr(mci, policy->mivr_uv);
+		if (ret)
+			goto out;
+	}
+	mci->policy_override = true;
+out:
+	mutex_unlock(&mci->chgdet_lock);
+	if (!ret)
+		power_supply_changed(psy);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mt6360_charger_set_policy);
+
+int mt6360_charger_clear_policy(struct power_supply *psy)
+{
+	struct mt6360_chg_info *mci = mt6360_psy_to_info(psy);
+	int ret;
+
+	if (!mci)
+		return -EINVAL;
+	mutex_lock(&mci->chgdet_lock);
+	mci->policy_override = false;
+	ret = mt6360_charger_restore_defaults(mci);
+	mutex_unlock(&mci->chgdet_lock);
+	if (!ret)
+		power_supply_changed(psy);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mt6360_charger_clear_policy);
+
+int mt6360_charger_set_hz_enable(struct power_supply *psy, bool enable)
+{
+	struct mt6360_chg_info *mci = mt6360_psy_to_info(psy);
+	int ret;
+
+	if (!mci)
+		return -EINVAL;
+	mutex_lock(&mci->chgdet_lock);
+	ret = mt6360_charger_write_hz(mci, enable);
+	mutex_unlock(&mci->chgdet_lock);
+	if (!ret)
+		power_supply_changed(psy);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mt6360_charger_set_hz_enable);
+
+int mt6360_charger_get_hz_enable(struct power_supply *psy, bool *enable)
+{
+	struct mt6360_chg_info *mci = mt6360_psy_to_info(psy);
+	unsigned int regval;
+	int ret;
+
+	if (!mci || !enable)
+		return -EINVAL;
+	ret = regmap_read(mci->regmap, MT6360_PMU_CHG_CTRL1, &regval);
+	if (ret)
+		return ret;
+	*enable = !!(regval & MT6360_HZ_MASK);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mt6360_charger_get_hz_enable);
+
+int mt6360_charger_set_chg_enable(struct power_supply *psy, bool enable)
+{
+	struct mt6360_chg_info *mci = mt6360_psy_to_info(psy);
+	int ret;
+
+	if (!mci)
+		return -EINVAL;
+	mutex_lock(&mci->chgdet_lock);
+	ret = mt6360_charger_write_chg_enable(mci, enable);
+	mutex_unlock(&mci->chgdet_lock);
+	if (!ret)
+		power_supply_changed(psy);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mt6360_charger_set_chg_enable);
+
+int mt6360_charger_get_chg_enable(struct power_supply *psy, bool *enable)
+{
+	struct mt6360_chg_info *mci = mt6360_psy_to_info(psy);
+	unsigned int regval;
+	int ret;
+
+	if (!mci || !enable)
+		return -EINVAL;
+	ret = regmap_read(mci->regmap, MT6360_PMU_CHG_CTRL2, &regval);
+	if (ret)
+		return ret;
+	*enable = !!(regval & MT6360_CHG_EN_MASK);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mt6360_charger_get_chg_enable);
+
+int mt6360_charger_set_te_enable(struct power_supply *psy, bool enable)
+{
+	struct mt6360_chg_info *mci = mt6360_psy_to_info(psy);
+	int ret;
+
+	if (!mci)
+		return -EINVAL;
+	mutex_lock(&mci->chgdet_lock);
+	ret = mt6360_charger_write_te(mci, enable);
+	mutex_unlock(&mci->chgdet_lock);
+	if (!ret)
+		power_supply_changed(psy);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mt6360_charger_set_te_enable);
+
+int mt6360_charger_get_te_enable(struct power_supply *psy, bool *enable)
+{
+	struct mt6360_chg_info *mci = mt6360_psy_to_info(psy);
+	unsigned int regval;
+	int ret;
+
+	if (!mci || !enable)
+		return -EINVAL;
+	ret = regmap_read(mci->regmap, MT6360_PMU_CHG_CTRL2, &regval);
+	if (ret)
+		return ret;
+	*enable = !!(regval & MT6360_TE_EN_MASK);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mt6360_charger_get_te_enable);
 
 static int mt6360_charger_probe(struct platform_device *pdev)
 {
@@ -808,7 +1446,7 @@ static int mt6360_charger_probe(struct platform_device *pdev)
 		return dev_err_probe(&pdev->dev, ret, "Failed to initial setting\n");
 
 	memcpy(&mci->psy_desc, &mt6360_charger_desc, sizeof(mci->psy_desc));
-	mci->psy_desc.name = dev_name(&pdev->dev);
+	mci->psy_desc.name = MT6360_CHG_PSY_NAME;
 	charger_cfg.drv_data = mci;
 	charger_cfg.fwnode = dev_fwnode(&pdev->dev);
 	mci->psy = devm_power_supply_register(&pdev->dev,
@@ -817,6 +1455,10 @@ static int mt6360_charger_probe(struct platform_device *pdev)
 		return dev_err_probe(&pdev->dev, PTR_ERR(mci->psy),
 				     "Failed to register power supply dev\n");
 
+	ret = devm_device_add_group(&pdev->dev, &mt6360_chg_attr_group);
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret,
+				     "Failed to register sysfs attributes\n");
 
 	ret = mt6360_chg_irq_register(pdev);
 	if (ret)

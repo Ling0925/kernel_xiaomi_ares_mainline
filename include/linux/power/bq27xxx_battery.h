@@ -4,6 +4,8 @@
 
 #include <linux/power_supply.h>
 
+#define BQ27Z561_BATTERY_DIGEST_LEN	32
+
 enum bq27xxx_chip {
 	BQ27000 = 1, /* bq27000, bq27200 */
 	BQ27010, /* bq27010, bq27210 */
@@ -64,18 +66,39 @@ struct bq27xxx_device_info {
 	int voltage_min_design;
 	int voltage_max_design;
 	bool removed;
+	bool suspended;
+	unsigned int i2c_err_cnt;
 	unsigned long last_update;
 	union power_supply_propval last_status;
 	struct delayed_work work;
 	struct power_supply *bat;
+	/* BQ27Z561 4.14-compatible "bms" alias power_supply */
+	struct power_supply *bat_bms;
 	struct list_head list;
 	struct mutex lock;
 	u8 *regs;
+	/* BQ27Z561 vendor (Android / 4.14 bq27z561_fg) extensions */
+	u8 digest[BQ27Z561_BATTERY_DIGEST_LEN];
+	bool authentic;
+	bool fast_mode;
+	int term_current;
+	int ffc_term_current;
+	int recharge_vol;
+	char vendor_name[16];
 };
 
 void bq27xxx_battery_update(struct bq27xxx_device_info *di);
 int bq27xxx_battery_setup(struct bq27xxx_device_info *di);
 void bq27xxx_battery_teardown(struct bq27xxx_device_info *di);
 extern const struct dev_pm_ops bq27xxx_battery_battery_pm_ops;
+
+/*
+ * BQ27Z561 vendor helpers (4.14 bq27z561_fg.c parity):
+ * SHA-256 challenge/response authentication and FFC fast-charge mode.
+ */
+int bq27z561_verify_digest(struct bq27xxx_device_info *di,
+			   const char *hex, size_t count);
+int bq27z561_get_digest_hex(struct bq27xxx_device_info *di, char *buf);
+int bq27z561_set_fastcharge_mode(struct bq27xxx_device_info *di, bool enable);
 
 #endif

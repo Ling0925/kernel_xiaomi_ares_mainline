@@ -1,25 +1,25 @@
 # SPDX-License-Identifier: GPL-2.0-only
 ccflags-y += -I$(src) -I$(src)/compat
 
-obj-m += ares_isp_mm.o
+obj-$(CONFIG_ARES_ISP) += ares_isp_mm.o
 ares_isp_mm-y := ares_mm_power.o ares_mm_iommu.o ares_mm_ion.o
 
-obj-m += ares_apusys.o
+obj-$(CONFIG_ARES_ISP) += ares_apusys.o
 
-obj-m += ares_mdp_cmdq.o
+obj-$(CONFIG_ARES_ISP) += ares_mdp_cmdq.o
 ares_mdp_cmdq-y := ares_gce.o ares_mdp.o
 
-obj-m += ares_camera_isp.o
+obj-$(CONFIG_ARES_ISP) += ares_camera_isp.o
 ares_camera_isp-y := isp_p1/camera_isp.o isp_p1/cam_qos_stub.o
 CFLAGS_isp_p1/camera_isp.o := -I$(src)/isp_p1 -Wno-unused-function -Wno-unused-variable -Wno-missing-prototypes -Wno-frame-larger-than -Wno-format
 CFLAGS_isp_p1/cam_qos_stub.o := -I$(src)/isp_p1
 
-obj-m += ares_camera_dip.o
+obj-$(CONFIG_ARES_ISP) += ares_camera_dip.o
 ares_camera_dip-y := ares_dip_main.o isp_dip/camera_dip.o isp_wpe/camera_wpe.o
 CFLAGS_isp_dip/camera_dip.o := -I$(src)/isp_dip -DMTK_DIP_COUNT=2 -DMTK_MSF_OFFSET=0 -Wno-unused-function -Wno-unused-variable -Wno-missing-prototypes -Wno-frame-larger-than -Wno-format
 CFLAGS_isp_wpe/camera_wpe.o := -I$(src)/isp_wpe -DMTK_WPE_COUNT=2 -Wno-unused-function -Wno-unused-variable -Wno-missing-prototypes -Wno-frame-larger-than -Wno-format
 
-obj-m += ares_isp_aux.o
+obj-$(CONFIG_ARES_ISP) += ares_isp_aux.o
 ares_isp_aux-y := ares_aux_main.o \
 	isp_fdvt/camera_fdvt.o \
 	isp_mfb/engine_request.o isp_mfb/camera_mfb.o \

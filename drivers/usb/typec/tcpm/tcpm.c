@@ -34,6 +34,52 @@
 
 #include <uapi/linux/sched/types.h>
 
+/*
+ * Xiaomi SVID 0x2717 unstructured VDM (UVDM) authentication support.
+ *
+ * The vendor batterysecret daemon drives adapter authentication through a
+ * set of unstructured VDMs addressed to SVID 0x2717.  Mainline tcpm only
+ * implements Structured VDMs and replies Not_Supported to unstructured
+ * ones, so add a small bridge API plus a callback hook for the
+ * ares_pd_auth driver.
+ */
+#define TCPM_UVDM_MAX_PDOS	7
+#define TCPM_UVDM_MAX_SVIDS	16
+
+struct tcpm_uvdm_status {
+	u8 attached;
+	u8 pd_capable;
+	u8 explicit_contract;
+	u8 state;		/* 0: not ready, 1: SNK_READY, 2: SRC_READY, 3: other */
+	u8 pwr_role;		/* 0: sink, 1: source */
+	u8 data_role;		/* 0: device, 1: host */
+	u8 negotiated_rev;	/* 0: rev1, 1: rev2, 2: rev3 */
+	u8 nr_source_caps;
+	u8 pps_supported;
+	u8 pps_active;
+	u16 nsvids;
+	u32 id_header;
+	u32 product;
+	u32 source_caps[TCPM_UVDM_MAX_PDOS];
+	u16 svids[TCPM_UVDM_MAX_SVIDS];
+};
+
+struct tcpm_port *tcpm_get_port_by_name(const char *name);
+int tcpm_uvdm_register_rx(struct tcpm_port *port, u16 svid,
+			  void (*cb)(void *context, u16 svid,
+				     const u32 *vdos, int cnt),
+			  void *context);
+void tcpm_uvdm_unregister_rx(struct tcpm_port *port, void *context);
+int tcpm_uvdm_send(struct tcpm_port *port, u16 svid, u8 cmd,
+		   const u32 *vdos, int cnt);
+int tcpm_uvdm_get_status(struct tcpm_port *port, struct tcpm_uvdm_status *st);
+int tcpm_uvdm_request_source_caps(struct tcpm_port *port);
+
+static bool xiaomi_uvdm_auth = true;
+module_param(xiaomi_uvdm_auth, bool, 0444);
+MODULE_PARM_DESC(xiaomi_uvdm_auth,
+		 "Enable Xiaomi SVID 0x2717 UVDM auth hooks (DRD data role on sink ports)");
+
 #define FOREACH_STATE(S)			\
 	S(INVALID_STATE),			\
 	S(TOGGLING),			\
@@ -592,7 +638,16 @@ struct tcpm_port {
 	int logbuffer_tail;
 	u8 *logbuffer[LOG_BUFFER_ENTRIES];
 #endif
+
+	/* Xiaomi SVID 0x2717 UVDM authentication bridge */
+	struct list_head list;
+	void (*uvdm_rx_cb)(void *context, u16 svid, const u32 *vdos, int cnt);
+	void *uvdm_rx_context;
+	u16 uvdm_rx_svid;
 };
+
+static DEFINE_MUTEX(tcpm_ports_lock);
+static LIST_HEAD(tcpm_ports_list);
 
 struct pd_rx_event {
 	struct kthread_work work;
@@ -2432,6 +2487,15 @@ static void tcpm_handle_vdm_request(struct tcpm_port *port,
 		port->vdm_sm_running = true;
 		rlen = tcpm_pd_svdm(port, adev, p, cnt, response, &adev_action,
 				    rx_sop_type, &response_tx_sop_type);
+	} else if (!PD_VDO_SVDM(p[0]) && port->uvdm_rx_cb &&
+		   PD_VDO_VID(p[0]) == port->uvdm_rx_svid) {
+		/*
+		 * Unstructured VDM (UVDM) for the registered SVID (Xiaomi
+		 * 0x2717).  The callback runs with port->lock held and must
+		 * be atomic (no sleeping, no calls back into tcpm).
+		 */
+		port->uvdm_rx_cb(port->uvdm_rx_context, port->uvdm_rx_svid,
+				 p, min_t(int, cnt, PD_MAX_PAYLOAD));
 	} else {
 		if (port->negotiated_rev >= PD_REV30)
 			tcpm_pd_handle_msg(port, PD_MSG_CTRL_NOT_SUPP, NONE_AMS);
@@ -7205,6 +7269,160 @@ unlock:
 	return ret;
 }
 
+/*
+ * Xiaomi SVID 0x2717 UVDM authentication bridge API.
+ *
+ * These helpers are exported for the ares_pd_auth driver which implements
+ * the /sys/class/Charging_Adapter/pd_adapter ABI consumed by the vendor
+ * batterysecret daemon.
+ */
+struct tcpm_port *tcpm_get_port_by_name(const char *name)
+{
+	struct tcpm_port *port, *found = NULL;
+
+	mutex_lock(&tcpm_ports_lock);
+	list_for_each_entry(port, &tcpm_ports_list, list) {
+		if (!name || !strcmp(dev_name(port->dev), name)) {
+			found = port;
+			break;
+		}
+	}
+	mutex_unlock(&tcpm_ports_lock);
+	return found;
+}
+EXPORT_SYMBOL_GPL(tcpm_get_port_by_name);
+
+int tcpm_uvdm_register_rx(struct tcpm_port *port, u16 svid,
+			  void (*cb)(void *context, u16 svid,
+				     const u32 *vdos, int cnt),
+			  void *context)
+{
+	int ret = 0;
+
+	if (!port || !cb)
+		return -EINVAL;
+
+	mutex_lock(&port->lock);
+	if (port->uvdm_rx_cb) {
+		ret = -EBUSY;
+	} else {
+		port->uvdm_rx_svid = svid;
+		port->uvdm_rx_cb = cb;
+		port->uvdm_rx_context = context;
+	}
+	mutex_unlock(&port->lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(tcpm_uvdm_register_rx);
+
+void tcpm_uvdm_unregister_rx(struct tcpm_port *port, void *context)
+{
+	if (!port)
+		return;
+
+	mutex_lock(&port->lock);
+	if (port->uvdm_rx_context == context) {
+		port->uvdm_rx_cb = NULL;
+		port->uvdm_rx_context = NULL;
+		port->uvdm_rx_svid = 0;
+	}
+	mutex_unlock(&port->lock);
+}
+EXPORT_SYMBOL_GPL(tcpm_uvdm_unregister_rx);
+
+int tcpm_uvdm_send(struct tcpm_port *port, u16 svid, u8 cmd,
+		   const u32 *vdos, int cnt)
+{
+	u32 header;
+	int ret = 0;
+
+	if (!port)
+		return -ENODEV;
+	if (cnt < 0 || cnt > PD_MAX_PAYLOAD - 1 || (cnt && !vdos))
+		return -EINVAL;
+
+	mutex_lock(&port->lock);
+	if (!port->attached || !port->explicit_contract || !port->pd_capable) {
+		ret = -ENODEV;
+	} else if ((port->state != SNK_READY && port->state != SRC_READY) ||
+		   port->vdm_sm_running || port->vdm_state > VDM_STATE_DONE ||
+		   port->ams != NONE_AMS) {
+		ret = -EBUSY;
+	} else {
+		/*
+		 * Unstructured VDM header: bit 15 clear, SVID in bits 31:16,
+		 * vendor request type (0x01) in bits 15:8 and the Xiaomi
+		 * command in bits 7:0.
+		 */
+		header = ((u32)svid << 16) | (0x01 << 8) | cmd;
+		tcpm_queue_vdm(port, header, vdos, cnt, TCPC_TX_SOP);
+	}
+	mutex_unlock(&port->lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(tcpm_uvdm_send);
+
+int tcpm_uvdm_get_status(struct tcpm_port *port, struct tcpm_uvdm_status *st)
+{
+	int i;
+
+	if (!port || !st)
+		return -EINVAL;
+
+	memset(st, 0, sizeof(*st));
+
+	mutex_lock(&port->lock);
+	st->attached = port->attached;
+	st->pd_capable = port->pd_capable;
+	st->explicit_contract = port->explicit_contract;
+	if (port->attached && port->pd_capable && port->explicit_contract) {
+		if (port->state == SNK_READY)
+			st->state = 1;
+		else if (port->state == SRC_READY)
+			st->state = 2;
+		else
+			st->state = 3;
+	}
+	st->pwr_role = port->pwr_role == TYPEC_SOURCE ? 1 : 0;
+	st->data_role = port->data_role == TYPEC_HOST ? 1 : 0;
+	st->negotiated_rev = min_t(u8, port->negotiated_rev, PD_MAX_REV);
+	st->id_header = port->partner_ident.id_header;
+	st->product = port->partner_ident.product;
+	st->nsvids = min_t(u16, port->mode_data.nsvids, TCPM_UVDM_MAX_SVIDS);
+	for (i = 0; i < st->nsvids; i++)
+		st->svids[i] = port->mode_data.svids[i];
+	st->nr_source_caps = min_t(u8, port->nr_source_caps, TCPM_UVDM_MAX_PDOS);
+	for (i = 0; i < st->nr_source_caps; i++)
+		st->source_caps[i] = port->source_caps[i];
+	st->pps_supported = port->pps_data.supported;
+	st->pps_active = port->pps_data.active;
+	mutex_unlock(&port->lock);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(tcpm_uvdm_get_status);
+
+int tcpm_uvdm_request_source_caps(struct tcpm_port *port)
+{
+	int ret;
+
+	if (!port)
+		return -ENODEV;
+
+	mutex_lock(&port->lock);
+	if (!port->attached || !port->pd_capable || !port->explicit_contract)
+		ret = -ENOTCONN;
+	else if (port->state != SNK_READY)
+		ret = -EAGAIN;
+	else if (port->vdm_sm_running)
+		ret = -EBUSY;
+	else
+		ret = tcpm_pd_send_control(port, PD_CTRL_GET_SOURCE_CAP,
+					   TCPC_TX_SOP);
+	mutex_unlock(&port->lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(tcpm_uvdm_request_source_caps);
+
 static const struct typec_operations tcpm_ops = {
 	.try_role = tcpm_try_role,
 	.dr_set = tcpm_dr_set,
@@ -7897,6 +8115,21 @@ struct tcpm_port *tcpm_register_port(struct device *dev, struct tcpc_dev *tcpc)
 	if (err < 0)
 		goto out_destroy_wq;
 
+	if (xiaomi_uvdm_auth && port->typec_caps.data == TYPEC_PORT_UFP &&
+	    port->typec_caps.type == TYPEC_PORT_SNK) {
+		/*
+		 * Xiaomi 67W UVDM authentication performs a PD Data Role
+		 * Swap to DFP before sending SVID 0x2717 requests.  Allow
+		 * the data role capability to be dual even when the
+		 * connector is described as UFP-only; the initial data role
+		 * remains TYPEC_DEVICE, so USB device/ADB operation on
+		 * standard hosts is unaffected.
+		 */
+		tcpm_log(port,
+			 "xiaomi_uvdm_auth: allowing DRD data role on sink port");
+		port->typec_caps.data = TYPEC_PORT_DRD;
+	}
+
 	tcpm_fw_get_timings(port, tcpc->fwnode);
 	tcpm_fw_get_pd_revision(port, tcpc->fwnode);
 
@@ -7950,6 +8183,10 @@ struct tcpm_port *tcpm_register_port(struct device *dev, struct tcpc_dev *tcpc)
 				      &tcpm_cable_ops);
 	port->registered = true;
 
+	mutex_lock(&tcpm_ports_lock);
+	list_add_tail(&port->list, &tcpm_ports_list);
+	mutex_unlock(&tcpm_ports_lock);
+
 	mutex_lock(&port->lock);
 	tcpm_init(port);
 	mutex_unlock(&port->lock);
@@ -7971,6 +8208,10 @@ EXPORT_SYMBOL_GPL(tcpm_register_port);
 void tcpm_unregister_port(struct tcpm_port *port)
 {
 	int i;
+
+	mutex_lock(&tcpm_ports_lock);
+	list_del_init(&port->list);
+	mutex_unlock(&tcpm_ports_lock);
 
 	port->registered = false;
 	kthread_destroy_worker(port->wq);

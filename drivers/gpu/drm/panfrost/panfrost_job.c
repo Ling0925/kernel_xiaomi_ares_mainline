@@ -24,6 +24,16 @@
 #include "panfrost_dump.h"
 
 #define JOB_TIMEOUT_MS 500
+/* Mali DDK r32p1 mali_kbase_config_defaults.h: DEFAULT_JS_SOFT_JOB_TIMEOUT
+ * is 3000ms (hard-stop 5s, reset 5.5s). 500ms is far more aggressive and
+ * triggers spurious scheduler timeouts on throttled Mali-G77/G57 hardware.
+ */
+#define JOB_TIMEOUT_TTRX_MS 3000
+
+static unsigned int job_timeout_ms;
+module_param(job_timeout_ms, uint, 0644);
+MODULE_PARM_DESC(job_timeout_ms,
+		 "GPU job timeout in ms (0 = auto: 3000 for TTRX/TNAX, else 500)");
 
 static bool disable_flush_reduction;
 module_param(disable_flush_reduction, bool, 0644);
@@ -207,12 +217,14 @@ static int panfrost_job_hw_submit(struct panfrost_job *job, int js)
 	struct panfrost_device *pfdev = job->pfdev;
 	unsigned int subslot;
 	u32 cfg;
+	bool use_flush_reduction;
 	u64 jc_head = job->jc;
 	int ret;
 
 	ret = pm_runtime_resume_and_get(pfdev->dev);
 	if (ret < 0)
 		return ret;
+	atomic64_inc(&pfdev->pm_stats.job_get);
 	if (READ_ONCE(pfdev->hw_state) != PANFROST_HW_READY) {
 		ret = -EIO;
 		goto put_pm;
@@ -235,11 +247,34 @@ static int panfrost_job_hw_submit(struct panfrost_job *job, int js)
 	 * start */
 	cfg |= JS_CONFIG_THREAD_PRI(8) |
 		JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE |
-		JS_CONFIG_END_FLUSH_CLEAN_INVALIDATE |
 		panfrost_get_job_chain_flag(job);
 
-	if (panfrost_has_hw_feature(pfdev, HW_FEATURE_FLUSH_REDUCTION) &&
-	    !disable_flush_reduction)
+	/*
+	 * G57/G77 advertise HW_FEATURE_CLEAN_ONLY_SAFE.  The Mali DDK
+	 * r32p1 (mali_kbase_jm_hw.c) programs JS_CONFIG_END_FLUSH_CLEAN for
+	 * these GPUs instead of a clean+invalidate end flush.
+	 */
+	if (panfrost_has_hw_feature(pfdev, HW_FEATURE_CLEAN_ONLY_SAFE))
+		cfg |= JS_CONFIG_END_FLUSH_CLEAN;
+	else
+		cfg |= JS_CONFIG_END_FLUSH_CLEAN_INVALIDATE;
+
+	/*
+	 * Flush reduction skips the START clean+invalidate when the flush ID
+	 * sampled at submit time differs from GPU_LATEST_FLUSH_ID (i.e. some
+	 * clean+invalidate ran after the sample).  That is only safe while the
+	 * previous job's END flush itself invalidated L2.  With the CLEAN-only
+	 * end flush used for HW_FEATURE_CLEAN_ONLY_SAFE, L2 keeps valid lines
+	 * whose contents can go stale after CPU/non-GPU writes to the same
+	 * memory, so keep the reduction for clean+invalidate end flushes only.
+	 * The disable_flush_reduction module parameter still overrides this.
+	 */
+	use_flush_reduction =
+		panfrost_has_hw_feature(pfdev, HW_FEATURE_FLUSH_REDUCTION) &&
+		!disable_flush_reduction &&
+		!panfrost_has_hw_feature(pfdev, HW_FEATURE_CLEAN_ONLY_SAFE);
+
+	if (use_flush_reduction)
 		cfg |= JS_CONFIG_ENABLE_FLUSH_REDUCTION;
 
 	if (panfrost_has_hw_issue(pfdev, HW_ISSUE_10649))
@@ -247,8 +282,7 @@ static int panfrost_job_hw_submit(struct panfrost_job *job, int js)
 
 	job_write(pfdev, JS_CONFIG_NEXT(js), cfg);
 
-	if (panfrost_has_hw_feature(pfdev, HW_FEATURE_FLUSH_REDUCTION) &&
-	    !disable_flush_reduction)
+	if (use_flush_reduction)
 		job_write(pfdev, JS_FLUSH_ID_NEXT(js), job->flush_id);
 
 	/* GO ! */
@@ -276,6 +310,7 @@ static int panfrost_job_hw_submit(struct panfrost_job *job, int js)
 	spin_unlock(&pfdev->js->job_lock);
 	return 0;
 put_pm:
+	atomic64_inc(&pfdev->pm_stats.job_put);
 	pm_runtime_put_autosuspend(pfdev->dev);
 	return ret;
 }
@@ -496,6 +531,7 @@ static void panfrost_job_handle_err(struct panfrost_device *pfdev,
 	if (signal_fence)
 		dma_fence_signal_locked(job->done_fence);
 
+	atomic64_inc(&pfdev->pm_stats.job_put);
 	pm_runtime_put_autosuspend(pfdev->dev);
 
 	if (panfrost_exception_needs_reset(pfdev, js_status)) {
@@ -515,6 +551,7 @@ static void panfrost_job_handle_done(struct panfrost_device *pfdev,
 	panfrost_devfreq_record_idle(&pfdev->pfdevfreq);
 
 	dma_fence_signal_locked(job->done_fence);
+	atomic64_inc(&pfdev->pm_stats.job_put);
 	pm_runtime_put_autosuspend(pfdev->dev);
 }
 
@@ -726,6 +763,7 @@ panfrost_reset(struct panfrost_device *pfdev,
 			if (pfdev->jobs[i][j]->requirements & PANFROST_JD_REQ_CYCLE_COUNT ||
 			    pfdev->jobs[i][j]->is_profiled)
 				panfrost_cycle_counter_put(pfdev->jobs[i][j]->pfdev);
+			atomic64_inc(&pfdev->pm_stats.job_put);
 			pm_runtime_put_noidle(pfdev->dev);
 			panfrost_devfreq_record_idle(&pfdev->pfdevfreq);
 		}
@@ -875,12 +913,24 @@ int panfrost_job_init(struct panfrost_device *pfdev)
 		.ops = &panfrost_sched_ops,
 		.num_rqs = DRM_SCHED_PRIORITY_COUNT,
 		.credit_limit = 2,
-		.timeout = msecs_to_jiffies(JOB_TIMEOUT_MS),
 		.name = "pan_js",
 		.dev = pfdev->dev,
 	};
 	struct panfrost_job_slot *js;
+	unsigned int timeout_ms;
 	int ret, j;
+
+	timeout_ms = READ_ONCE(job_timeout_ms);
+	if (!timeout_ms) {
+		if (panfrost_model_eq(pfdev, 0x9000) ||
+		    panfrost_model_eq(pfdev, 0x9001) ||
+		    panfrost_model_eq(pfdev, 0x9003))
+			timeout_ms = JOB_TIMEOUT_TTRX_MS;
+		else
+			timeout_ms = JOB_TIMEOUT_MS;
+	}
+	args.timeout = msecs_to_jiffies(timeout_ms);
+	dev_info(pfdev->dev, "GPU job timeout: %u ms\n", timeout_ms);
 
 	/* All GPUs have two entries per queue, but without jobchain
 	 * disambiguation stopping the right job in the close path is tricky,
@@ -1025,6 +1075,13 @@ void panfrost_job_close(struct panfrost_file_priv *panfrost_priv)
 		}
 	}
 	spin_unlock(&pfdev->js->job_lock);
+}
+
+int panfrost_job_credit_count(struct panfrost_device *pfdev, int slot)
+{
+	if (!pfdev->js || slot < 0 || slot >= NUM_JOB_SLOTS)
+		return -1;
+	return atomic_read(&pfdev->js->queue[slot].sched.credit_count);
 }
 
 int panfrost_job_is_idle(struct panfrost_device *pfdev)

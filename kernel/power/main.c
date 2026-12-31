@@ -393,6 +393,35 @@ void pm_report_max_hw_sleep(u64 t)
 {
 	suspend_stats.max_hw_sleep = t;
 }
+
+int ares_suspend_stats_summary(char *buf, size_t size);
+int ares_suspend_stats_summary(char *buf, size_t size)
+{
+	int last_dev, last_err, last_step;
+	char dev_name[40];
+	int err_val;
+	unsigned int ok, fail, freeze_f, prep_f, susp_f;
+
+	mutex_lock(&suspend_stats_lock);
+	ok = suspend_stats.success;
+	fail = suspend_stats.fail;
+	freeze_f = suspend_stats.step_failures[SUSPEND_FREEZE - 1];
+	prep_f = suspend_stats.step_failures[SUSPEND_PREPARE - 1];
+	susp_f = suspend_stats.step_failures[SUSPEND_SUSPEND - 1];
+	last_dev = (suspend_stats.last_failed_dev + REC_FAILED_NUM - 1) % REC_FAILED_NUM;
+	last_err = (suspend_stats.last_failed_errno + REC_FAILED_NUM - 1) % REC_FAILED_NUM;
+	last_step = (suspend_stats.last_failed_step + REC_FAILED_NUM - 1) % REC_FAILED_NUM;
+	strscpy(dev_name, suspend_stats.failed_devs[last_dev], sizeof(dev_name));
+	err_val = suspend_stats.errno[last_err];
+	mutex_unlock(&suspend_stats_lock);
+
+	return scnprintf(buf, size,
+			 "ok=%u fail=%u freeze=%u prep=%u susp=%u last_dev=%s last_err=%d last_step=%d",
+			 ok, fail, freeze_f, prep_f, susp_f,
+			 dev_name[0] ? dev_name : "none", err_val,
+			 (int)suspend_stats.failed_steps[last_step]);
+}
+EXPORT_SYMBOL_GPL(ares_suspend_stats_summary);
 EXPORT_SYMBOL_GPL(pm_report_max_hw_sleep);
 
 static const char * const suspend_step_names[] = {

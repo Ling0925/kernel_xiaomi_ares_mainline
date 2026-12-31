@@ -65,7 +65,9 @@
 
 #ifdef CONFIG_HAVE_ARCH_MMAP_RND_BITS
 const int mmap_rnd_bits_min = CONFIG_ARCH_MMAP_RND_BITS_MIN;
-int mmap_rnd_bits_max __ro_after_init = CONFIG_ARCH_MMAP_RND_BITS_MAX;
+/* Match 39-bit default user VA window (DEFAULT_MAP_WINDOW_64 = 1<<39, max 24 bits). */
+int mmap_rnd_bits_max __ro_after_init =
+	(CONFIG_ARCH_MMAP_RND_BITS_MAX > 24 ? 24 : CONFIG_ARCH_MMAP_RND_BITS_MAX);
 int mmap_rnd_bits __read_mostly = CONFIG_ARCH_MMAP_RND_BITS;
 #endif
 #ifdef CONFIG_HAVE_ARCH_MMAP_RND_COMPAT_BITS

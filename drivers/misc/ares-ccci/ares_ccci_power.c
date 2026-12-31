@@ -368,7 +368,12 @@ int ares_ccci_power_sleep_check(struct device *dev)
 		return 0;
 	power = md->hw_info->power;
 	mutex_lock(&power->lock);
-	ret = power->attached || power->prepared || power->fault ? -EBUSY : 0;
+	/*
+	 * Allow s2idle while MD1 is healthy and running: ccci_modem_pm_suspend
+	 * keeps MD1 powered and all 4 modem wake IRQs (MD_WDT, CCIF0_AP,
+	 * CCIF_AP_DATA, DPMAIF_AP) remain armed via irq_set_irq_wake().
+	 */
+	ret = power->fault ? -EBUSY : 0;
 	mutex_unlock(&power->lock);
 	return ret;
 }

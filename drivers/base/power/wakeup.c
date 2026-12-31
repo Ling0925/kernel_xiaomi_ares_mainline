@@ -1178,3 +1178,39 @@ static int __init wakeup_sources_debugfs_init(void)
 }
 
 postcore_initcall(wakeup_sources_debugfs_init);
+
+int ares_active_wakeup_sources_summary(char *buf, size_t size);
+int ares_active_wakeup_sources_summary(char *buf, size_t size)
+{
+	struct wakeup_source *ws;
+	ktime_t now = ktime_get();
+	int srcuidx, pos = 0, cnt = 0;
+
+	srcuidx = srcu_read_lock(&wakeup_srcu);
+	list_for_each_entry_rcu_locked(ws, &wakeup_sources, entry) {
+		unsigned long flags;
+		bool active;
+		s64 dur_ms = 0;
+
+		spin_lock_irqsave(&ws->lock, flags);
+		active = ws->active;
+		if (active)
+			dur_ms = ktime_to_ms(ktime_sub(now, ws->last_time));
+		spin_unlock_irqrestore(&ws->lock, flags);
+
+		if (active) {
+			pos += scnprintf(buf + pos, size - pos, "%s%s(%lldms)",
+					 cnt ? "," : "",
+					 ws->name ? ws->name : "?", dur_ms);
+			cnt++;
+			if (pos >= (int)size - 32)
+				break;
+		}
+	}
+	srcu_read_unlock(&wakeup_srcu, srcuidx);
+
+	if (!cnt)
+		pos += scnprintf(buf + pos, size - pos, "none");
+	return pos;
+}
+EXPORT_SYMBOL_GPL(ares_active_wakeup_sources_summary);

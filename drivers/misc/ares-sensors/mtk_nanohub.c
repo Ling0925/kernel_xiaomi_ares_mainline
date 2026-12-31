@@ -157,6 +157,17 @@ static struct sensor_info support_sensors[SENSOR_TYPE_SENSOR_MAX];
 static int support_size;
 static DEFINE_MUTEX(sensor_state_mtx);
 static DEFINE_MUTEX(flush_mtx);
+static atomic_t internal_light_flush_pending = ATOMIC_INIT(0);
+static DEFINE_SPINLOCK(ares_disp_als_lock);
+static u32 ares_disp_als_bright = 1023;
+static u32 ares_disp_als_fps = 60;
+static bool ares_disp_als_on = true;
+static bool ares_disp_als_valid;
+static struct work_struct ares_disp_als_work;
+static struct work_struct ares_light_refresh_work;
+
+extern void ares_disp_register_als_cb(void (*cb)(u32, u32, bool));
+extern void ares_disp_unregister_als_cb(void (*cb)(u32, u32, bool));
 static atomic_t power_status = ATOMIC_INIT(SENSOR_POWER_DOWN);
 static DECLARE_WAIT_QUEUE_HEAD(chre_kthread_wait);
 static DECLARE_WAIT_QUEUE_HEAD(power_reset_wait);
@@ -845,17 +856,22 @@ static int mtk_nanohub_report_data(struct data_unit_t *data_t)
 		if (data_t->flush_action != FLUSH_ACTION) {
 			err = mtk_nanohub_report_to_manager(data_t);
 		} else {
-			/* for flush only !err true we decrease flushcnt */
-			mutex_lock(&flush_mtx);
-			if (sensor_state[sensor_type].flushcnt > 0) {
-				err = mtk_nanohub_report_to_manager(data_t);
-				if (!err)
-					sensor_state[sensor_type].flushcnt--;
-			} else {
-				/* no need flush err must reset to 0 */
+			if (sensor_type == SENSOR_TYPE_LIGHT &&
+			    atomic_dec_if_positive(&internal_light_flush_pending) >= 0) {
 				err = 0;
+			} else {
+				/* for flush only !err true we decrease flushcnt */
+				mutex_lock(&flush_mtx);
+				if (sensor_state[sensor_type].flushcnt > 0) {
+					err = mtk_nanohub_report_to_manager(data_t);
+					if (!err)
+						sensor_state[sensor_type].flushcnt--;
+				} else {
+					/* no need flush err must reset to 0 */
+					err = 0;
+				}
+				mutex_unlock(&flush_mtx);
 			}
-			mutex_unlock(&flush_mtx);
 		}
 		/* for debugging timestamp reverse */
 		if (data_t->flush_action == DATA_ACTION && !err) {
@@ -944,15 +960,25 @@ static int mtk_nanohub_server_dispatch_data(uint32_t *currWp)
 static int als_sensor_send_dram_info_to_hub(void)
 {
 	unsigned int dram_info[2] = {0};
-	int ret = 0;
+	int ret = 0, retry = 0;
 
 	dram_info[0] = scp_get_reserve_mem_phys(SENS_ALS_CALI_MEM_ID);
 	dram_info[1] = scp_get_reserve_mem_size(SENS_ALS_CALI_MEM_ID);
-
-	ret = scp_ipi_send(IPI_ALS_CALI, dram_info, sizeof(dram_info),
-		10, SCP_A_ID);
+	if (!dram_info[0] || dram_info[1] < 0x3c4) {
+		pr_err("%s invalid dram_info pa=0x%x sz=0x%x\n",
+		       __func__, dram_info[0], dram_info[1]);
+		return -EINVAL;
+	}
+	wmb();
+	do {
+		ret = scp_ipi_send(IPI_ALS_CALI, dram_info, sizeof(dram_info),
+			10, SCP_A_ID);
+		if (ret != SCP_IPI_BUSY)
+			break;
+		usleep_range(1000, 2000);
+	} while (++retry < 10);
 	if (ret != IPI_ACTION_DONE)
-		pr_err("%s fail!\n", __func__);
+		pr_err("%s fail ret=%d!\n", __func__, ret);
 
 	return ret;
 }
@@ -1126,10 +1152,28 @@ static void mtk_nanohub_check_fusion_state(int sensor_type)
 }
 #endif
 
+static int mtk_nanohub_write_cfg(const void *buf, size_t len,
+				 const char *op, uint8_t sensor_id, uint8_t cmd_id)
+{
+	ssize_t ret;
+
+	ret = nanohub_external_write((const uint8_t *)buf, len);
+	if (ret != (ssize_t)len) {
+		int err = (ret < 0) ? (int)ret : -EIO;
+
+		pr_err_ratelimited("nanohub %s fail: id=%u cmd=%u ret=%zd len=%zu pwr=%d\n",
+				   op, sensor_id, cmd_id, ret, len,
+				   atomic_read(&power_status));
+		return err;
+	}
+	return 0;
+}
+
 int mtk_nanohub_enable_to_hub(uint8_t sensor_id, int enabledisable)
 {
 	uint8_t sensor_type = id_to_type(sensor_id);
 	struct ConfigCmd cmd;
+	uint8_t prev_enable;
 	int ret = 0;
 
 	if (enabledisable == 1)
@@ -1145,22 +1189,29 @@ int mtk_nanohub_enable_to_hub(uint8_t sensor_id, int enabledisable)
 		mutex_unlock(&sensor_state_mtx);
 		return -1;
 	}
+	prev_enable = sensor_state[sensor_type].enable;
 	sensor_state[sensor_type].enable = enabledisable;
 	#ifdef CONFIG_CUSTOM_KERNEL_SCP_BUMP_UP
 	mtk_nanohub_check_fusion_state(sensor_type);
-    #endif
+	#endif
 	init_sensor_config_cmd(&cmd, sensor_type);
-	pr_debug("sensor_id id %d, sensor_type:%d\n", sensor_id,sensor_type);
+	pr_debug("sensor_id id %d, sensor_type:%d\n", sensor_id, sensor_type);
 	if (atomic_read(&power_status) == SENSOR_POWER_UP) {
-		ret = nanohub_external_write((const uint8_t *)&cmd,
-			sizeof(struct ConfigCmd));
-		if (ret < 0)
-			pr_err("fail enable: [%d,%d]\n", sensor_id, cmd.cmd);
+		ret = mtk_nanohub_write_cfg(&cmd, sizeof(struct ConfigCmd),
+					    "enable", sensor_id, cmd.cmd);
+		if (ret < 0) {
+			sensor_state[sensor_type].enable = prev_enable;
+			#ifdef CONFIG_CUSTOM_KERNEL_SCP_BUMP_UP
+			mtk_nanohub_check_fusion_state(sensor_type);
+			#endif
+			mutex_unlock(&sensor_state_mtx);
+			return ret;
+		}
 	}
 	if (!enabledisable)
 		mtk_nanohub_disable_report_flush(sensor_id);
 	mutex_unlock(&sensor_state_mtx);
-	return ret < 0 ? ret : 0;
+	return 0;
 }
 
 int mtk_nanohub_batch_to_hub(uint8_t sensor_id,
@@ -1171,6 +1222,8 @@ int mtk_nanohub_batch_to_hub(uint8_t sensor_id,
 	struct ConfigCmd cmd;
 	int ret = 0;
 	uint64_t rate = 1024000000000ULL;
+	uint32_t prev_rate;
+	uint64_t prev_latency;
 
 	mutex_lock(&sensor_state_mtx);
 	if (sensor_id >= ID_SENSOR_MAX) {
@@ -1183,6 +1236,8 @@ int mtk_nanohub_batch_to_hub(uint8_t sensor_id,
 		mutex_unlock(&sensor_state_mtx);
 		return -1;
 	}
+	prev_rate = sensor_state[sensor_type].rate;
+	prev_latency = sensor_state[sensor_type].latency;
 	if (samplingPeriodNs > 0 &&
 		sensor_state[sensor_type].rate != SENSOR_RATE_ONCHANGE &&
 		sensor_state[sensor_type].rate != SENSOR_RATE_ONESHOT) {
@@ -1194,14 +1249,17 @@ int mtk_nanohub_batch_to_hub(uint8_t sensor_id,
 	sensor_state[sensor_type].latency = maxBatchReportLatencyNs;
 	init_sensor_config_cmd(&cmd, sensor_type);
 	if (atomic_read(&power_status) == SENSOR_POWER_UP) {
-		ret = nanohub_external_write((const uint8_t *)&cmd,
-			sizeof(struct ConfigCmd));
-		if (ret < 0)
-			pr_err("failed batch: [%d,%d,%lld,%d]\n",
-				sensor_id, cmd.rate, cmd.latency, cmd.cmd);
+		ret = mtk_nanohub_write_cfg(&cmd, sizeof(struct ConfigCmd),
+					    "batch", sensor_id, cmd.cmd);
+		if (ret < 0) {
+			sensor_state[sensor_type].rate = prev_rate;
+			sensor_state[sensor_type].latency = prev_latency;
+			mutex_unlock(&sensor_state_mtx);
+			return ret;
+		}
 	}
 	mutex_unlock(&sensor_state_mtx);
-	return ret < 0 ? ret : 0;
+	return 0;
 }
 
 int mtk_nanohub_flush_to_hub(uint8_t sensor_id)
@@ -1232,10 +1290,9 @@ int mtk_nanohub_flush_to_hub(uint8_t sensor_id)
 	init_sensor_config_cmd(&cmd, sensor_type);
 	cmd.cmd = CONFIG_CMD_FLUSH;
 	if (atomic_read(&power_status) == SENSOR_POWER_UP) {
-		ret = nanohub_external_write((const uint8_t *)&cmd,
-			sizeof(struct ConfigCmd));
+		ret = mtk_nanohub_write_cfg(&cmd, sizeof(struct ConfigCmd),
+					    "flush", sensor_id, cmd.cmd);
 		if (ret < 0) {
-			pr_err("failed flush: [%d]\n", sensor_id);
 			mutex_lock(&flush_mtx);
 			if (sensor_state[sensor_type].flushcnt > 0)
 				sensor_state[sensor_type].flushcnt--;
@@ -1263,13 +1320,88 @@ int mtk_nanohub_cfg_to_hub(uint8_t sensor_id, uint8_t *data, uint8_t count)
 	cmd->cmd = CONFIG_CMD_CFG_DATA;
 	memcpy(cmd->data, data, count);
 	if (atomic_read(&power_status) == SENSOR_POWER_UP) {
-		ret = nanohub_external_write((const uint8_t *)cmd,
-			sizeof(struct ConfigCmd) + count);
-		if (ret < 0)
-			pr_err("failed cfg: [%d,%d]\n", sensor_id, cmd->cmd);
+		ret = mtk_nanohub_write_cfg(cmd, sizeof(struct ConfigCmd) + count,
+					    "cfg", sensor_id, cmd->cmd);
 	}
 	vfree(cmd);
 	return ret < 0 ? ret : 0;
+}
+
+static int ares_als_send_display_cfg(u32 command, u32 value)
+{
+	__le32 data[6] = {
+		cpu_to_le32(command),
+		cpu_to_le32(value),
+		0, 0, 0, 0,
+	};
+
+	return mtk_nanohub_cfg_to_hub(ID_LIGHT, (uint8_t *)data, sizeof(data));
+}
+
+static void ares_als_push_display_state(void)
+{
+	unsigned long flags;
+	u32 bright, fps;
+	bool on, valid;
+
+	if (atomic_read(&power_status) != SENSOR_POWER_UP)
+		return;
+
+	spin_lock_irqsave(&ares_disp_als_lock, flags);
+	bright = ares_disp_als_bright;
+	fps = ares_disp_als_fps;
+	on = ares_disp_als_on;
+	valid = ares_disp_als_valid;
+	spin_unlock_irqrestore(&ares_disp_als_lock, flags);
+
+	if (!valid)
+		return;
+
+	ares_als_send_display_cfg(100, on ? bright : 0);
+	ares_als_send_display_cfg(101, fps == 120 ? 1 : 0);
+	ares_als_send_display_cfg(102, 0);
+}
+
+static void ares_disp_als_work_fn(struct work_struct *work)
+{
+	ares_als_push_display_state();
+}
+
+static void ares_nanohub_disp_cb(u32 brightness, u32 fps, bool panel_on)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&ares_disp_als_lock, flags);
+	ares_disp_als_bright = brightness;
+	ares_disp_als_fps = fps;
+	ares_disp_als_on = panel_on;
+	ares_disp_als_valid = true;
+	spin_unlock_irqrestore(&ares_disp_als_lock, flags);
+
+	if (atomic_read(&power_status) == SENSOR_POWER_UP)
+		schedule_work(&ares_disp_als_work);
+}
+
+static void ares_light_refresh_work_fn(struct work_struct *work)
+{
+	struct ConfigCmd cmd;
+	int ret;
+
+	mutex_lock(&sensor_state_mtx);
+	if (!sensor_state[SENSOR_TYPE_LIGHT].sensorType ||
+	    !sensor_state[SENSOR_TYPE_LIGHT].enable ||
+	    atomic_read(&power_status) != SENSOR_POWER_UP) {
+		mutex_unlock(&sensor_state_mtx);
+		return;
+	}
+	init_sensor_config_cmd(&cmd, SENSOR_TYPE_LIGHT);
+	cmd.cmd = CONFIG_CMD_FLUSH;
+	atomic_inc(&internal_light_flush_pending);
+	ret = mtk_nanohub_write_cfg(&cmd, sizeof(cmd), "light-refresh",
+				    ID_LIGHT, cmd.cmd);
+	if (ret < 0)
+		atomic_dec_if_positive(&internal_light_flush_pending);
+	mutex_unlock(&sensor_state_mtx);
 }
 
 int mtk_nanohub_calibration_to_hub(uint8_t sensor_id)
@@ -2241,11 +2373,15 @@ void mtk_nanohub_power_up_loop(void *data)
 	mtk_nanohub_start_timesync();
 	/* 6. we restore sensor calibration data when scp reboot */
 	mtk_nanohub_restoring_config();
+	/* 6b. push cached OLED display brightness/refresh/DC state to tcs3718 */
+	ares_als_push_display_state();
 	/* 7. we enable sensor which sensor is enable by framework */
 	mutex_lock(&sensor_state_mtx);
 	for (id = 0; id < ID_SENSOR_MAX; id++)
 		mtk_nanohub_restoring_sensor(id);
 	mutex_unlock(&sensor_state_mtx);
+	if (sensor_state[SENSOR_TYPE_LIGHT].enable)
+		schedule_work(&ares_light_refresh_work);
 
 	/* 8. create mamanger last */
 	mtk_nanohub_create_manager();
@@ -2331,10 +2467,16 @@ static void cabc_backled_data_notification_work(struct work_struct *work)
 static int mtk_nanohub_enable(struct hf_device *hfdev,
 		int sensor_type, int en)
 {
+	int ret;
+
 	if (sensor_type <= 0)
 		return 0;
-	/* pr_notice("%s [%d,%d]\n", __func__, sensor_type, en); */
-	return mtk_nanohub_enable_to_hub(type_to_id(sensor_type), en);
+	if (!en && sensor_type == SENSOR_TYPE_LIGHT)
+		cancel_work_sync(&ares_light_refresh_work);
+	ret = mtk_nanohub_enable_to_hub(type_to_id(sensor_type), en);
+	if (!ret && en && sensor_type == SENSOR_TYPE_LIGHT)
+		schedule_work(&ares_light_refresh_work);
+	return ret;
 }
 
 static int mtk_nanohub_batch(struct hf_device *hfdev,
@@ -3398,6 +3540,9 @@ static int mtk_nanohub_probe(struct platform_device *pdev)
 	atomic_set(&device->create_manager_first_boot, 0);
 	/* init timestamp sync worker */
 	INIT_WORK(&device->sync_time_worker, mtk_nanohub_sync_time_work);
+	INIT_WORK(&ares_disp_als_work, ares_disp_als_work_fn);
+	INIT_WORK(&ares_light_refresh_work, ares_light_refresh_work_fn);
+	ares_disp_register_als_cb(ares_nanohub_disp_cb);
 #ifdef BACKLED_STATE_NOTIFY
 	INIT_WORK(&device->cabc_notify_work, cabc_backled_data_notification_work);
 	device->cabc_backled_data = 0;
@@ -3466,6 +3611,9 @@ static void mtk_nanohub_remove(struct platform_device *pdev)
 {
 	struct mtk_nanohub_device *device = mtk_nanohub_dev;
 
+	ares_disp_unregister_als_cb(ares_nanohub_disp_cb);
+	cancel_work_sync(&ares_disp_als_work);
+	cancel_work_sync(&ares_light_refresh_work);
 	timer_delete_sync(&device->sync_time_timer);
 	wakeup_source_unregister(device->time_sync_wakeup_src);
 	wakeup_source_unregister(device->data_notify_wakeup_src);
@@ -3509,12 +3657,14 @@ int elliptic_io_open_port(int portid)
 	pr_debug("ELUS sensor_enable_to_hub (1)");
 	return mtk_nanohub_enable_to_hub(ID_ELLIPTIC_FUSION, 1);
 }
+EXPORT_SYMBOL_GPL(elliptic_io_open_port);
 
 int elliptic_io_close_port(int portid)
 {
 	pr_debug("ELUS sensor_enable_to_hub (0)");
 	return mtk_nanohub_enable_to_hub(ID_ELLIPTIC_FUSION, 0);
 }
+EXPORT_SYMBOL_GPL(elliptic_io_close_port);
 
 
 static struct platform_device mtk_nanohub_pdev = {

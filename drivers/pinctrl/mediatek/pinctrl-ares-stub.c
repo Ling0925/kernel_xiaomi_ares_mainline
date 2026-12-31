@@ -58,6 +58,7 @@ struct ares_pinctrl {
 	void __iomem *iocfg_tm;
 	void __iomem *iocfg_rm;
 	void __iomem *iocfg_rm_11c2;
+	void __iomem *iocfg_lm;
 };
 
 static void __iomem *ares_bank_reg(struct ares_pinctrl *priv,
@@ -341,9 +342,12 @@ static bool ares_eint_allowed(unsigned long hwirq)
 	case 5:		/* gamekey hall_right */
 	case 11:	/* st21nfc IRQ */
 	case 15:	/* fingerprint IRQ */
+	case 16:	/* bq2597x-master IRQ */
+	case 19:	/* bq2597x-slave IRQ */
 	case 21:	/* focaltech touch IRQ */
 	case 22:	/* aw8697 haptic IRQ */
 	case 24:	/* mt6360 PMIC IRQ */
+	case 25:	/* mt6360 TCPC PD_IRQB */
 	case 111:	/* gamekey key_left */
 	case 112:	/* gamekey key_right */
 		return true;
@@ -429,16 +433,27 @@ static int ares_eint_input(void *data, unsigned long hwirq)
 			writel(BIT(4), priv->iocfg_rm_11c2 + 0x94);
 		}
 		break;
+	case 16:
+		/* IOCFG_LM (0x11e20000): GPIO16 IES 0x30 bit 21, PU 0x70 bit 21, PD 0x50 bit 21, SMT 0xc0 bit 8 */
+		if (priv->iocfg_lm) {
+			writel(BIT(21), priv->iocfg_lm + 0x34);
+			writel(BIT(21), priv->iocfg_lm + 0x74);
+			writel(BIT(21), priv->iocfg_lm + 0x58);
+			writel(BIT(8), priv->iocfg_lm + 0xc4);
+		}
+		break;
+	case 19:
 	case 21:
 	case 22:
 	case 24:
+	case 25:
 		/* IOCFG_TM (0x11f30000): GPIO18..25 IES bits 10..17, shared SMT bit 1 */
 		writel(BIT(hwirq - 8), priv->iocfg_tm + 0x54);
 		writel(BIT(1), priv->iocfg_tm + 0xf4);
-		if (hwirq == 22) {
-			/* AW8697 IRQ pull-up */
-			writel(BIT(14), priv->iocfg_tm + 0x94);
-			writel(BIT(14), priv->iocfg_tm + 0x78);
+		if (hwirq == 19 || hwirq == 22 || hwirq == 25) {
+			/* Active-low open-drain IRQ pull-up (BQ2597x slave / AW8697 / MT6360 PD_IRQB) */
+			writel(BIT(hwirq - 8), priv->iocfg_tm + 0x94);
+			writel(BIT(hwirq - 8), priv->iocfg_tm + 0x78);
 		}
 		break;
 	default:
@@ -567,6 +582,7 @@ static int ares_pinctrl_probe(struct platform_device *pdev)
 	if (IS_ERR(priv->iocfg_rm))
 		priv->iocfg_rm = NULL;
 	priv->iocfg_rm_11c2 = devm_ioremap(dev, 0x11c20000UL, 0x1000);
+	priv->iocfg_lm = devm_ioremap(dev, 0x11e20000UL, 0x1000);
 
 	if (of_property_read_bool(dev->of_node, "xiaomi,ares-pmic-touch")) {
 		ret = ares_eint_init(pdev, priv);

@@ -24,6 +24,7 @@
 #include <linux/scatterlist.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
+#include <linux/suspend.h>
 
 #define I2C_RS_TRANSFER			(1 << 4)
 #define I2C_ARB_LOST			(1 << 3)
@@ -1577,6 +1578,22 @@ static int mtk_i2c_resume_noirq(struct device *dev)
 {
 	int ret;
 	struct mtk_i2c *i2c = dev_get_drvdata(dev);
+
+	/*
+	 * During s2idle, SoC I2C wrappers never lose power. Skipping
+	 * mtk_i2c_init_hw() avoids repeated I2C_SOFT_RST / DMA_WARM_RST cycles
+	 * on shared multi-channel controllers (such as MT6893 i2c9 hosting
+	 * bq27z561 and bq2597x), matching vendor 4.14 resume behavior.
+	 */
+	if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE) {
+		ret = clk_bulk_prepare(I2C_MT65XX_CLK_MAX, i2c->clocks);
+		if (ret) {
+			dev_err(dev, "clock prepare failed!\n");
+			return ret;
+		}
+		i2c_mark_adapter_resumed(&i2c->adap);
+		return 0;
+	}
 
 	ret = clk_bulk_prepare_enable(I2C_MT65XX_CLK_MAX, i2c->clocks);
 	if (ret) {

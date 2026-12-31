@@ -1,1 +1,1 @@
-obj-m := ares_scp.o
+obj-$(CONFIG_ARES_SCP) += ares_scp.o

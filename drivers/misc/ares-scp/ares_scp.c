@@ -82,6 +82,23 @@
 #define MTK_SIP_KERNEL_SCP_DVFS_CTRL	0xC2000232UL
 #define SCP_REQ_RELEASE		0
 #define SCP_REQ_26M		BIT(0)
+#define SCP_REQ_IFR		BIT(1)
+#define SCP_REQ_SYSPLL1		BIT(2)
+
+/* topckgen (0x10000000) atomic CLR/SET/UPD for CLK_TOP_SCP_SEL (CLK_CFG_0[18:16]) */
+#define TOPCKGEN_PHYS		0x10000000UL
+#define TOPCKGEN_SIZE		0x1000UL
+#define TOP_CLK_CFG_UPDATE	0x0004
+#define TOP_CLK_CFG_0		0x0010
+#define TOP_CLK_CFG_0_SET	0x0014
+#define TOP_CLK_CFG_0_CLR	0x0018
+#define TOP_SCP_SEL_SHIFT	16
+#define TOP_SCP_SEL_MASK	(0x7U << TOP_SCP_SEL_SHIFT)
+#define TOP_SCP_PDN_BIT		BIT(23)
+#define TOP_SCP_UPD_BIT		BIT(2)
+/* scp_parents: 0=clk26m, 2=mainpll_d6_d2(182M), 3=mainpll_d6(364M), 5=mainpll_d4_d2(273M) */
+#define TOP_SCP_MUX_BOOST	5U	/* mainpll_d4_d2 = 273 MHz (MAINPLL is PLL_AO) */
+#define SCP_CLK_OPP4_FREQ	416U
 
 /* ---------------- Mailbox Pin Layout (MT6885/MT6893) ---------------- */
 enum {
@@ -163,8 +180,7 @@ enum {
 #define PIN_OUT_SIZE_SCP_MPOOL			34
 #define PIN_IN_SIZE_SCP_MPOOL			30
 
-typedef int (*mbox_pin_cb_t)(unsigned int ipi_id, void *prdata,
-			     void *data, unsigned int len);
+/* mbox_pin_cb_t is declared in ares_scp.h */
 
 struct ares_mbox_info {
 	int irq_num;
@@ -206,6 +222,7 @@ struct ares_mbox_pin_send {
 
 struct scp_regs {
 	void __iomem *scpsys;
+	void __iomem *topckgen;
 	void __iomem *sram;
 	void __iomem *cfg;
 	void __iomem *clkctrl;
@@ -329,6 +346,10 @@ static int scp_awake_counts[SCP_CORE_TOTAL];
 static DEFINE_SPINLOCK(scp_awake_spinlock);
 static DEFINE_SPINLOCK(mpool_lock);
 static DEFINE_MUTEX(scp_A_notify_mutex);
+static DEFINE_MUTEX(scp_dvfs_mutex);
+static unsigned int scp_feature_refs[NUM_FEATURE_ID];
+static bool scp_boost_active;
+static unsigned int scp_boot_mux;
 static BLOCKING_NOTIFIER_HEAD(scp_A_notifier_list);
 
 static struct workqueue_struct *scp_wq;
@@ -537,14 +558,97 @@ phys_addr_t scp_get_reserve_mem_size(enum scp_reserve_mem_id_t id)
 }
 EXPORT_SYMBOL_GPL(scp_get_reserve_mem_size);
 
-/* ---------------- Feature / WDT Stubs ---------------- */
+/* ---------------- Feature DVFS Boost & WDT ---------------- */
+static void scp_set_top_mux(unsigned int mux)
+{
+	if (!scpreg.topckgen)
+		return;
+	writel(TOP_SCP_SEL_MASK | TOP_SCP_PDN_BIT,
+	       scpreg.topckgen + TOP_CLK_CFG_0_CLR);
+	if (mux & 0x7U)
+		writel((mux & 0x7U) << TOP_SCP_SEL_SHIFT,
+		       scpreg.topckgen + TOP_CLK_CFG_0_SET);
+	writel(TOP_SCP_UPD_BIT, scpreg.topckgen + TOP_CLK_CFG_UPDATE);
+	mb();
+}
+
+static bool scp_need_boost_locked(void)
+{
+	return scp_feature_refs[ULTRA_FEATURE_ID] > 0 ||
+	       scp_feature_refs[FUSION_FEATURE_ID] > 0 ||
+	       scp_feature_refs[SPEAKER_PROTECT_FEATURE_ID] > 0 ||
+	       scp_feature_refs[VOW_BARGEIN_FEATURE_ID] > 0;
+}
+
+static void scp_apply_dvfs_locked(void)
+{
+	bool want = scp_need_boost_locked();
+	u32 freq, cur;
+	int i, ret;
+
+	if (!is_scp_ready(SCP_A_ID))
+		return;
+
+	if (want && !scp_boost_active) {
+		writel(0x0302, SCP_SCP2SPM_VOL_LV);
+		scp_resource_req(SCP_REQ_26M | SCP_REQ_IFR | SCP_REQ_SYSPLL1);
+		scp_set_top_mux(TOP_SCP_MUX_BOOST);
+
+		cur = readl(CURRENT_FREQ_REG);
+		if (cur != SCP_CLK_OPP4_FREQ) {
+			freq = SCP_CLK_OPP4_FREQ;
+			writel(freq, EXPECTED_FREQ_REG);
+			ret = ares_ipi_send_chan(IPI_OUT_DVFS_SET_FREQ_0, &freq,
+						 PIN_OUT_SIZE_DVFS_SET_FREQ_0, 200);
+			if (ret != SCP_IPI_DONE)
+				pr_warn("DVFS IPI send failed: %d\n", ret);
+			for (i = 0; i < 60; i++) {
+				cur = readl(CURRENT_FREQ_REG);
+				if (cur == SCP_CLK_OPP4_FREQ)
+					break;
+				usleep_range(1000, 2000);
+			}
+		}
+
+		/* Keep 26M + infra while SCP runs on SYSCLK/scp_sel (matches stock CLK_OPP4) */
+		scp_resource_req(SCP_REQ_26M | SCP_REQ_IFR);
+		scp_boost_active = true;
+		pr_info("SCP DVFS boost ON: mux=%u cur=%u exp=%u clk_sw=0x%x cfg0=0x%x\n",
+			TOP_SCP_MUX_BOOST, readl(CURRENT_FREQ_REG),
+			readl(EXPECTED_FREQ_REG),
+			scpreg.clkctrl ? readl(scpreg.clkctrl) : 0,
+			scpreg.topckgen ? readl(scpreg.topckgen + TOP_CLK_CFG_0) : 0);
+	} else if (!want && scp_boost_active) {
+		scp_set_top_mux(scp_boot_mux);
+		writel(0x0010, SCP_SCP2SPM_VOL_LV);
+		scp_resource_req(SCP_REQ_RELEASE);
+		scp_boost_active = false;
+		pr_info("SCP DVFS boost OFF: mux=%u cfg0=0x%x\n",
+			scp_boot_mux,
+			scpreg.topckgen ? readl(scpreg.topckgen + TOP_CLK_CFG_0) : 0);
+	}
+}
+
 void scp_register_feature(enum feature_id id)
 {
+	if (id >= NUM_FEATURE_ID)
+		return;
+	mutex_lock(&scp_dvfs_mutex);
+	scp_feature_refs[id]++;
+	scp_apply_dvfs_locked();
+	mutex_unlock(&scp_dvfs_mutex);
 }
 EXPORT_SYMBOL_GPL(scp_register_feature);
 
 void scp_deregister_feature(enum feature_id id)
 {
+	if (id >= NUM_FEATURE_ID)
+		return;
+	mutex_lock(&scp_dvfs_mutex);
+	if (scp_feature_refs[id] > 0)
+		scp_feature_refs[id]--;
+	scp_apply_dvfs_locked();
+	mutex_unlock(&scp_dvfs_mutex);
 }
 EXPORT_SYMBOL_GPL(scp_deregister_feature);
 
@@ -683,8 +787,8 @@ static irqreturn_t ares_mbox_isr(int irq, void *dev_id)
 	return IRQ_HANDLED;
 }
 
-static int ares_ipi_register(unsigned int chan_id, mbox_pin_cb_t cb,
-			     void *prdata, void *msg)
+int ares_ipi_register(unsigned int chan_id, mbox_pin_cb_t cb,
+		      void *prdata, void *msg)
 {
 	struct ares_mbox_pin_recv *pin;
 
@@ -699,6 +803,7 @@ static int ares_ipi_register(unsigned int chan_id, mbox_pin_cb_t cb,
 	pin->pin_buf = msg;
 	return 0;
 }
+EXPORT_SYMBOL_GPL(ares_ipi_register);
 
 static int ares_mbox_trysend(struct ares_mbox_pin_send *pin, void *data, int len_slots)
 {
@@ -721,8 +826,8 @@ static int ares_mbox_trysend(struct ares_mbox_pin_send *pin, void *data, int len
 	return SCP_IPI_DONE;
 }
 
-static int ares_ipi_send_chan(unsigned int chan_id, void *data,
-			      int len_slots, int timeout_ms)
+int ares_ipi_send_chan(unsigned int chan_id, void *data,
+		       int len_slots, int timeout_ms)
 {
 	struct ares_mbox_pin_send *pin;
 	u64 deadline;
@@ -758,6 +863,7 @@ static int ares_ipi_send_chan(unsigned int chan_id, void *data,
 	scp_awake_unlock((void *)(uintptr_t)SCP_A_ID);
 	return ret;
 }
+EXPORT_SYMBOL_GPL(ares_ipi_send_chan);
 
 /* ---------------- Legacy MPOOL IPI Wrapper ---------------- */
 static int scp_legacy_handler(unsigned int chan_id, void *prdata,
@@ -882,7 +988,11 @@ static void scp_ready_ws(struct work_struct *ws)
 	blocking_notifier_call_chain(&scp_A_notifier_list, SCP_EVENT_READY, NULL);
 	mutex_unlock(&scp_A_notify_mutex);
 
-	scp_resource_req(SCP_REQ_RELEASE);
+	mutex_lock(&scp_dvfs_mutex);
+	scp_apply_dvfs_locked();
+	if (!scp_boost_active)
+		scp_resource_req(SCP_REQ_RELEASE);
+	mutex_unlock(&scp_dvfs_mutex);
 }
 
 static int scp_ready_ipi_handler(unsigned int id, void *prdata,
@@ -987,6 +1097,11 @@ static void scp_reset_ws(struct work_struct *ws)
 		mpool[i].pending_cnt = 0;
 	spin_unlock_irqrestore(&mpool_lock, flags);
 
+	mutex_lock(&scp_dvfs_mutex);
+	scp_boost_active = false;
+	scp_set_top_mux(scp_boot_mux);
+	mutex_unlock(&scp_dvfs_mutex);
+
 	writel(0x0010, SCP_SCP2SPM_VOL_LV);
 	writel((u32)scp_mem_base_phys, DRAM_RESV_ADDR_REG);
 	writel((u32)scp_mem_size, DRAM_RESV_SIZE_REG);
@@ -1034,13 +1149,17 @@ static ssize_t scp_A_reg_status_show(struct device *dev,
 	return sysfs_emit(buf,
 		"c0_status=%08x c0_pc=%08x c0_lr=%08x c0_sp=%08x\n"
 		"c1_status=%08x c1_pc=%08x c1_lr=%08x c1_sp=%08x\n"
-		"resv_phys=%pa resv_size=%pa ready=%u awake=%d\n",
+		"resv_phys=%pa resv_size=%pa ready=%u awake=%d boost=%d cur=%u exp=%u sw=%08x cfg0=%08x\n",
 		readl(R_CORE0_STATUS), readl(R_CORE0_MON_PC),
 		readl(R_CORE0_MON_LR), readl(R_CORE0_MON_SP),
 		readl(R_CORE1_STATUS), readl(R_CORE1_MON_PC),
 		readl(R_CORE1_MON_LR), readl(R_CORE1_MON_SP),
 		&scp_mem_base_phys, &scp_mem_size,
-		is_scp_ready(SCP_A_ID), scp_awake_counts[SCP_A_ID]);
+		is_scp_ready(SCP_A_ID), scp_awake_counts[SCP_A_ID],
+		scp_boost_active, readl(CURRENT_FREQ_REG),
+		readl(EXPECTED_FREQ_REG),
+		scpreg.clkctrl ? readl(scpreg.clkctrl) : 0,
+		scpreg.topckgen ? readl(scpreg.topckgen + TOP_CLK_CFG_0) : 0);
 }
 static DEVICE_ATTR_RO(scp_A_reg_status);
 
@@ -1150,6 +1269,11 @@ static int ares_scp_probe(struct platform_device *pdev)
 	scpreg.scpsys = devm_ioremap(dev, INFRACFG_AO_PHYS, INFRACFG_AO_SIZE);
 	if (!scpreg.scpsys)
 		return -ENOMEM;
+
+	scpreg.topckgen = devm_ioremap(dev, TOPCKGEN_PHYS, TOPCKGEN_SIZE);
+	if (scpreg.topckgen)
+		scp_boot_mux = (readl(scpreg.topckgen + TOP_CLK_CFG_0) &
+				TOP_SCP_SEL_MASK) >> TOP_SCP_SEL_SHIFT;
 
 	of_property_read_u32(dev->of_node, "scp_sramSize", &scpreg.scp_tcmsize);
 	if (!scpreg.scp_tcmsize)
@@ -1295,6 +1419,11 @@ static int ares_scp_probe(struct platform_device *pdev)
 
 	/* Keep 26M during SCP boot, tell SCP its shared DRAM window, and release core0 reset */
 	scp_resource_req(SCP_REQ_26M);
+	mutex_lock(&scp_dvfs_mutex);
+	scp_boost_active = false;
+	scp_set_top_mux(scp_boot_mux);
+	mutex_unlock(&scp_dvfs_mutex);
+
 	writel(0x0010, SCP_SCP2SPM_VOL_LV);
 	writel((u32)scp_mem_base_phys, DRAM_RESV_ADDR_REG);
 	writel((u32)scp_mem_size, DRAM_RESV_SIZE_REG);

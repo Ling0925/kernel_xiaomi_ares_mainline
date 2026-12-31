@@ -19,6 +19,7 @@
 #include <linux/mm.h>
 #include <linux/pfn.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/platform_data/simplefb.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
@@ -28,6 +29,7 @@
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_atomic_state_helper.h>
+#include <drm/drm_blend.h>
 #include <drm/drm_connector.h>
 #include <drm/drm_damage_helper.h>
 #include <drm/drm_device.h>
@@ -53,6 +55,9 @@
 #define DRIVER_DESC "Experimental MT6893 retained DSI command-mode scanout"
 #define DRIVER_MAJOR	1
 #define DRIVER_MINOR	0
+
+/* 1 PRIMARY + 3 OVERLAY planes mapped onto the four OVL0 physical layers. */
+#define ARES_PLANE_NUM ARES_OVL_MAX_LAYERS
 
 /*
  * Helpers for simplefb
@@ -202,33 +207,38 @@ simplefb_get_format_of(struct drm_device *dev, struct device_node *of_node)
  * Simple Framebuffer device
  */
 
+/*
+ * Complete atomic state for one frame, holding references to every active
+ * plane framebuffer until DSI_DONE + OVL dma_idle.
+ */
+struct ares_frame {
+	bool valid;
+	bool multi;
+	/* Legacy single-plane scanout on OVL0 layer1. */
+	u32 addr;
+	u32 pitch;
+	u32 format;
+	bool opaque;
+	/* Multi-plane scanout: layers[] is indexed by plane/physical layer. */
+	struct ares_ovl_layer layers[ARES_OVL_MAX_LAYERS];
+	struct drm_framebuffer *fbs[ARES_PLANE_NUM];
+	struct drm_pending_vblank_event *event;
+	bool need_sync;
+};
+
 struct ares_lk_device {
 	struct drm_sysfb_device sysfb;
 	struct ares_retained *retained;
 	/* Extra references survive a failed DMA transaction until reboot. */
-	struct drm_framebuffer *scanout_fb;
-	struct drm_framebuffer *pending_fb;
+	struct ares_frame queued_frame;
+	struct ares_frame pending_frame;
+	struct ares_frame scanout_frame;
+	bool queued_valid;
 	bool fault_module_pinned;
 	/* Async RT scanout worker so Panfrost/SF overlap with DSI transmission */
 	struct kthread_worker *scanout_worker;
 	struct kthread_work scanout_work;
 	spinlock_t scanout_lock;
-	/* Per-commit staging filled in plane_update, committed in crtc_atomic_flush */
-	struct drm_framebuffer *staged_fb;
-	u32 staged_addr;
-	u32 staged_pitch;
-	u32 staged_format;
-	bool staged_opaque;
-	bool staged_need_sync;
-	bool staged_valid;
-	/* Queued work item handed off to ares-scanout */
-	struct drm_framebuffer *queued_fb;
-	struct drm_pending_vblank_event *queued_event;
-	u32 queued_addr;
-	u32 queued_pitch;
-	u32 queued_format;
-	bool queued_opaque;
-	bool queued_valid;
 
 	/* clocks */
 #if defined CONFIG_OF && defined CONFIG_COMMON_CLK
@@ -251,6 +261,7 @@ struct ares_lk_device {
 	u32 formats[4];
 	struct backlight_device *backlight;
 	struct drm_plane primary_plane;
+	struct drm_plane overlay_planes[ARES_PLANE_NUM - 1];
 	struct drm_crtc crtc;
 	struct drm_encoder encoder;
 	struct drm_connector connector;
@@ -573,9 +584,23 @@ static int ares_lk_device_attach_genpd(struct ares_lk_device *sdev)
  * Modesetting
  */
 
-static const u64 ares_lk_primary_plane_format_modifiers[] = {
+static const u64 ares_lk_plane_format_modifiers[] = {
 	DRM_SYSFB_PLANE_FORMAT_MODIFIERS,
 };
+
+static bool ares_format_supported(u32 format)
+{
+	return format == DRM_FORMAT_XRGB8888 ||
+	       format == DRM_FORMAT_ARGB8888 ||
+	       format == DRM_FORMAT_XBGR8888 ||
+	       format == DRM_FORMAT_ABGR8888;
+}
+
+static struct drm_plane *ares_plane_by_index(struct ares_lk_device *sdev,
+					     int idx)
+{
+	return idx ? &sdev->overlay_planes[idx - 1] : &sdev->primary_plane;
+}
 
 static int ares_framebuffer_layout(struct drm_framebuffer *fb,
 				   u32 *address, u32 *pitch)
@@ -583,11 +608,7 @@ static int ares_framebuffer_layout(struct drm_framebuffer *fb,
 	struct drm_gem_object *obj = drm_gem_fb_get_obj(fb, 0);
 	struct drm_gem_dma_object *dma_obj;
 
-	if (!obj ||
-	    (fb->format->format != DRM_FORMAT_XRGB8888 &&
-	     fb->format->format != DRM_FORMAT_ARGB8888 &&
-	     fb->format->format != DRM_FORMAT_XBGR8888 &&
-	     fb->format->format != DRM_FORMAT_ABGR8888) ||
+	if (!obj || !ares_format_supported(fb->format->format) ||
 	    fb->modifier != DRM_FORMAT_MOD_LINEAR)
 		return -EINVAL;
 	dma_obj = to_drm_gem_dma_obj(obj);
@@ -597,12 +618,103 @@ static int ares_framebuffer_layout(struct drm_framebuffer *fb,
 			       fb->width, fb->height, fb->pitches[0], address, pitch);
 }
 
+/*
+ * Validate and resolve an overlay plane (non-fullscreen OVL0 layer).
+ * Rejects scaling, rotation/reflection, non-linear (AFBC) modifiers,
+ * multi-plane/non-contiguous or unmapped dma-bufs, and anything OVL0 cannot
+ * fetch.  All rejected layers make drm_hwcomposer fall back to GPU client
+ * composition for that frame.
+ */
+static int ares_overlay_layout(struct drm_plane_state *state,
+			       u32 *address, u32 *pitch)
+{
+	struct drm_framebuffer *fb = state->fb;
+	struct drm_gem_object *obj;
+	struct drm_gem_dma_object *dma_obj;
+	u64 extent, start, addr;
+	u32 src_x, src_y, src_w, src_h, dst_x, dst_y, dst_w, dst_h, stride;
+
+	if (!fb || !state->crtc)
+		return -EINVAL;
+	if (!ares_format_supported(fb->format->format) ||
+	    fb->format->num_planes != 1 || fb->format->cpp[0] != 4 ||
+	    fb->modifier != DRM_FORMAT_MOD_LINEAR)
+		return -EINVAL;
+	if (state->rotation != DRM_MODE_ROTATE_0)
+		return -EINVAL;
+	if (state->pixel_blend_mode > DRM_MODE_BLEND_PIXEL_NONE)
+		return -EINVAL;
+	/* OVL0 reads integer pixels only; reject sub-pixel source rects. */
+	if ((state->src.x1 | state->src.y1 | state->src.x2 |
+	     state->src.y2) & 0xffff)
+		return -EINVAL;
+	if (state->src.x1 < 0 || state->src.y1 < 0)
+		return -EINVAL;
+	src_x = state->src.x1 >> 16;
+	src_y = state->src.y1 >> 16;
+	src_w = (state->src.x2 - state->src.x1) >> 16;
+	src_h = (state->src.y2 - state->src.y1) >> 16;
+	dst_x = state->dst.x1;
+	dst_y = state->dst.y1;
+	dst_w = state->dst.x2 - state->dst.x1;
+	dst_h = state->dst.y2 - state->dst.y1;
+	if (!src_w || !src_h || src_w != dst_w || src_h != dst_h)
+		return -EINVAL;
+	if (state->dst.x1 < 0 || state->dst.y1 < 0 ||
+	    dst_x + dst_w > 1080 || dst_y + dst_h > 2400)
+		return -EINVAL;
+	if (src_w > 4095 || src_h > 4095 || dst_x >= 4096 || dst_y >= 4096)
+		return -EINVAL;
+	if (src_x > fb->width || src_w > fb->width - src_x ||
+	    src_y > fb->height || src_h > fb->height - src_y)
+		return -EINVAL;
+	if (!fb->width || !fb->height)
+		return -EINVAL;
+	obj = drm_gem_fb_get_obj(fb, 0);
+	if (!obj)
+		return -EINVAL;
+	dma_obj = to_drm_gem_dma_obj(obj);
+	if (dma_to_phys(obj->dev->dev, dma_obj->dma_addr) != dma_obj->dma_addr)
+		return -EINVAL;
+	stride = fb->pitches[0];
+	if ((fb->offsets[0] & 63) || (stride & 63) || stride > 0xfffff ||
+	    (u64)stride < (u64)fb->width * 4)
+		return -EINVAL;
+	extent = (u64)(fb->height - 1) * stride + (u64)fb->width * 4;
+	if (fb->offsets[0] > obj->size ||
+	    extent > obj->size - fb->offsets[0])
+		return -EINVAL;
+	if (dma_obj->dma_addr > 0xffffffffULL)
+		return -EINVAL;
+	start = (u64)dma_obj->dma_addr + fb->offsets[0];
+	if ((start & 63) || start > 0xffffffffULL ||
+	    extent - 1 > 0xffffffffULL - start)
+		return -EINVAL;
+	addr = start + (u64)src_x * 4 + (u64)src_y * stride;
+	if (addr > 0xffffffffULL || (addr & 63))
+		return -EINVAL;
+	*address = (u32)addr;
+	*pitch = stride;
+	return 0;
+}
+
+static void ares_frame_put_fbs(struct ares_frame *frame)
+{
+	int i;
+
+	for (i = 0; i < ARES_PLANE_NUM; i++) {
+		if (frame->fbs[i]) {
+			drm_framebuffer_put(frame->fbs[i]);
+			frame->fbs[i] = NULL;
+		}
+	}
+	frame->valid = false;
+}
+
 static void ares_release_scanout(struct ares_lk_device *sdev)
 {
-	if (sdev->scanout_fb) {
-		drm_framebuffer_put(sdev->scanout_fb);
-		sdev->scanout_fb = NULL;
-	}
+	if (sdev->scanout_frame.valid)
+		ares_frame_put_fbs(&sdev->scanout_frame);
 }
 
 static void ares_latch_fault(struct ares_lk_device *sdev, int error)
@@ -644,36 +756,56 @@ static void ares_fail_vblank_event(struct drm_device *dev,
 	drm_event_cancel_free(dev, &event->base);
 }
 
+/*
+ * Always ensure any GPU write fence on a scanout dma-buf has signaled before
+ * OVL0 DMA begins, even if an explicit IN_FENCE_FD caused
+ * drm_gem_plane_helper_prepare_fb() to skip implicit write fences.
+ */
+static int ares_wait_gpu_fence(struct ares_lk_device *sdev,
+			       struct drm_framebuffer *fb)
+{
+	struct drm_gem_object *obj = drm_gem_fb_get_obj(fb, 0);
+	long wret;
+
+	if (!obj || !obj->resv ||
+	    dma_resv_test_signaled(obj->resv, DMA_RESV_USAGE_WRITE))
+		return 0;
+	sdev->retained->late_gpu_fences++;
+	wret = dma_resv_wait_timeout(obj->resv, DMA_RESV_USAGE_WRITE, false,
+				     msecs_to_jiffies(200));
+	if (wret <= 0) {
+		sdev->retained->late_gpu_timeouts++;
+		wret = dma_resv_wait_timeout(obj->resv, DMA_RESV_USAGE_WRITE,
+					     false, msecs_to_jiffies(500));
+		if (wret <= 0)
+			return wret ? (int)wret : -ETIMEDOUT;
+	}
+	return 0;
+}
+
 static void ares_scanout_flush(struct ares_lk_device *sdev, bool drop_queued)
 {
-	struct drm_framebuffer *dropped_fb = NULL;
-	struct drm_framebuffer *dropped_staged = NULL;
+	struct ares_frame dropped = { };
 	struct drm_pending_vblank_event *dropped_ev = NULL;
 	unsigned long flags;
 
 	if (drop_queued) {
 		spin_lock_irqsave(&sdev->scanout_lock, flags);
-		if (sdev->staged_valid) {
-			dropped_staged = sdev->staged_fb;
-			sdev->staged_fb = NULL;
-			sdev->staged_valid = false;
-		}
 		if (sdev->queued_valid) {
-			dropped_fb = sdev->queued_fb;
-			dropped_ev = sdev->queued_event;
-			sdev->queued_fb = NULL;
-			sdev->queued_event = NULL;
+			dropped = sdev->queued_frame;
+			memset(&sdev->queued_frame, 0,
+			       sizeof(sdev->queued_frame));
 			sdev->queued_valid = false;
+			dropped_ev = dropped.event;
+			dropped.event = NULL;
 		}
 		spin_unlock_irqrestore(&sdev->scanout_lock, flags);
 	}
 	/* Always wait for any in-flight scanout (DSI_DONE + dma_idle) before signaling dropped_ev. */
 	if (sdev->scanout_worker)
 		kthread_flush_work(&sdev->scanout_work);
-	if (dropped_staged)
-		drm_framebuffer_put(dropped_staged);
-	if (dropped_fb)
-		drm_framebuffer_put(dropped_fb);
+	if (dropped.valid)
+		ares_frame_put_fbs(&dropped);
 	if (dropped_ev)
 		ares_send_vblank_event(&sdev->crtc, dropped_ev);
 }
@@ -684,46 +816,47 @@ static void ares_scanout_work_fn(struct kthread_work *work)
 		container_of(work, struct ares_lk_device, scanout_work);
 
 	for (;;) {
-		struct drm_framebuffer *fb = NULL;
-		struct drm_pending_vblank_event *ev = NULL;
-		u32 addr = 0, pitch = 0, format = 0;
-		bool opaque = true;
+		struct ares_frame frame = { };
+		struct drm_pending_vblank_event *ev;
 		unsigned long flags;
+		bool have_frame = false;
 		int ret;
 
 		spin_lock_irqsave(&sdev->scanout_lock, flags);
 		if (sdev->queued_valid) {
-			fb = sdev->queued_fb;
-			ev = sdev->queued_event;
-			addr = sdev->queued_addr;
-			pitch = sdev->queued_pitch;
-			format = sdev->queued_format;
-			opaque = sdev->queued_opaque;
-			sdev->queued_fb = NULL;
-			sdev->queued_event = NULL;
+			frame = sdev->queued_frame;
+			memset(&sdev->queued_frame, 0,
+			       sizeof(sdev->queued_frame));
 			sdev->queued_valid = false;
+			have_frame = true;
 		}
 		spin_unlock_irqrestore(&sdev->scanout_lock, flags);
 
-		if (!fb) {
-			if (ev)
-				ares_send_vblank_event(&sdev->crtc, ev);
+		if (!have_frame)
 			break;
-		}
 
 		ret = READ_ONCE(sdev->retained->fault);
 		if (ret) {
-			drm_framebuffer_put(fb);
-			ares_fail_vblank_event(&sdev->sysfb.dev, ev, ret);
+			ares_frame_put_fbs(&frame);
+			ares_fail_vblank_event(&sdev->sysfb.dev, frame.event, ret);
 			continue;
 		}
 
-		sdev->pending_fb = fb;
-		ret = ares_retained_scanout(sdev->retained, addr, pitch, format, opaque);
+		sdev->pending_frame = frame;
+		if (frame.multi)
+			ret = ares_retained_scanout_layers(sdev->retained,
+							    frame.layers);
+		else
+			ret = ares_retained_scanout(sdev->retained, frame.addr,
+						    frame.pitch, frame.format,
+						    frame.opaque);
 		if (!ret) {
+			ev = sdev->pending_frame.event;
 			ares_release_scanout(sdev);
-			sdev->scanout_fb = sdev->pending_fb;
-			sdev->pending_fb = NULL;
+			sdev->scanout_frame = sdev->pending_frame;
+			sdev->scanout_frame.event = NULL;
+			memset(&sdev->pending_frame, 0,
+			       sizeof(sdev->pending_frame));
 			/*
 			 * Signal OUT_FENCE & flip_done ONLY AFTER DSI_DONE + dma_idle
 			 * (restoring b032dee zero-glitch guarantee so HWC/Panfrost can
@@ -731,6 +864,8 @@ static void ares_scanout_work_fn(struct kthread_work *work)
 			 */
 			ares_send_vblank_event(&sdev->crtc, ev);
 		} else {
+			ev = frame.event;
+			sdev->pending_frame.event = NULL;
 			ares_latch_fault(sdev, ret);
 			ares_fail_vblank_event(&sdev->sysfb.dev, ev, ret);
 			drm_err_once(&sdev->sysfb.dev,
@@ -743,69 +878,33 @@ static void ares_plane_update(struct drm_plane *plane, struct drm_atomic_state *
 {
 	struct ares_lk_device *sdev = container_of(plane->dev, struct ares_lk_device, sysfb.dev);
 	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
-	struct drm_crtc_state *old_crtc_state, *new_crtc_state;
-	struct drm_framebuffer *old_staged = NULL;
-	unsigned long flags;
-	bool need_sync;
+	struct drm_crtc_state *new_crtc_state;
 	u32 address, pitch;
 	int ret, idx;
 
-	old_crtc_state = drm_atomic_get_old_crtc_state(state, new_state->crtc);
+	if (!new_state || !new_state->crtc)
+		return;
 	new_crtc_state = drm_atomic_get_new_crtc_state(state, new_state->crtc);
-	if (!new_crtc_state->active)
+	if (!new_crtc_state || !new_crtc_state->active)
 		return;
 	if (!drm_dev_enter(plane->dev, &idx)) {
 		ares_cancel_frame_events(state, -ENODEV);
 		return;
 	}
-	ret = ares_framebuffer_layout(new_state->fb, &address, &pitch);
-	if (ret)
-		goto failed;
-	if (READ_ONCE(sdev->retained->fault)) {
-		ret = READ_ONCE(sdev->retained->fault);
-		goto failed;
+	ret = READ_ONCE(sdev->retained->fault);
+	if (!ret && new_state->fb && new_state->visible) {
+		/*
+		 * Only configuration errors are latched as permanent faults
+		 * here.  The GPU write-fence wait is done in
+		 * ares_crtc_atomic_flush(), where a transient timeout can drop
+		 * just this frame without stopping scanout.
+		 */
+		if (plane->type == DRM_PLANE_TYPE_PRIMARY)
+			ret = ares_framebuffer_layout(new_state->fb, &address,
+						      &pitch);
+		else
+			ret = ares_overlay_layout(new_state, &address, &pitch);
 	}
-	/*
-	 * Always ensure any GPU write fence on the scanout dma-buf has
-	 * signaled before OVL0 DMA begins, even if an explicit IN_FENCE_FD
-	 * caused drm_gem_plane_helper_prepare_fb() to skip implicit write fences.
-	 */
-	{
-		struct drm_gem_object *obj = drm_gem_fb_get_obj(new_state->fb, 0);
-
-		if (obj && obj->resv &&
-		    !dma_resv_test_signaled(obj->resv, DMA_RESV_USAGE_WRITE)) {
-			sdev->retained->late_gpu_fences++;
-			dma_resv_wait_timeout(obj->resv, DMA_RESV_USAGE_WRITE,
-					      false, msecs_to_jiffies(200));
-		}
-	}
-
-	/*
-	 * Wake-up and modeset frames finish synchronously in crtc_atomic_flush()
-	 * before ares_crtc_enable() sends SLPOUT/DISPON or switches MIPI rate.
-	 * Steady-state frames hand off to ares-scanout paired with crtc->state->event
-	 * so OUT_FENCE signals only after DSI_DONE + dma_idle.
-	 */
-	need_sync = !old_crtc_state || !old_crtc_state->active ||
-		    drm_atomic_crtc_needs_modeset(new_crtc_state) ||
-		    !sdev->scanout_worker;
-	drm_framebuffer_get(new_state->fb);
-	spin_lock_irqsave(&sdev->scanout_lock, flags);
-	if (sdev->staged_valid)
-		old_staged = sdev->staged_fb;
-	sdev->staged_fb = new_state->fb;
-	sdev->staged_addr = address;
-	sdev->staged_pitch = pitch;
-	sdev->staged_format = new_state->fb->format->format;
-	sdev->staged_opaque = true;
-	sdev->staged_need_sync = need_sync;
-	sdev->staged_valid = true;
-	spin_unlock_irqrestore(&sdev->scanout_lock, flags);
-
-	if (old_staged)
-		drm_framebuffer_put(old_staged);
-failed:
 	if (ret) {
 		ares_latch_fault(sdev, ret);
 		ares_cancel_frame_events(state, ret);
@@ -819,6 +918,9 @@ static void ares_plane_disable(struct drm_plane *plane, struct drm_atomic_state 
 	struct ares_lk_device *sdev = container_of(plane->dev, struct ares_lk_device, sysfb.dev);
 	int ret, idx;
 
+	/* Overlay planes are dropped from the next OVL0 multi-plane frame. */
+	if (plane->type != DRM_PLANE_TYPE_PRIMARY)
+		return;
 	if (!drm_dev_enter(plane->dev, &idx)) {
 		ares_cancel_frame_events(state, -ENODEV);
 		return;
@@ -843,32 +945,47 @@ static int ares_plane_check(struct drm_plane *plane, struct drm_atomic_state *st
 	u32 address, pitch;
 	int ret, idx;
 
+	if (!new_state)
+		return -EINVAL;
 	if (!drm_dev_enter(plane->dev, &idx))
 		return -ENODEV;
 	ret = READ_ONCE(sdev->retained->fault);
 	drm_dev_exit(idx);
 	if (ret)
 		return ret;
-	if (new_state->crtc)
+	if (new_state->crtc) {
 		crtc_state = drm_atomic_get_new_crtc_state(state, new_state->crtc);
+		if (!crtc_state)
+			return -EINVAL;
+	}
+	if (plane->type == DRM_PLANE_TYPE_PRIMARY) {
+		ret = drm_atomic_helper_check_plane_state(new_state, crtc_state,
+				DRM_PLANE_NO_SCALING, DRM_PLANE_NO_SCALING,
+				false, false);
+		if (ret || !new_state->visible)
+			return ret;
+		if (new_state->src_x || new_state->src_y ||
+		    new_state->src_w != 1080U << 16 ||
+		    new_state->src_h != 2400U << 16)
+			return -EINVAL;
+		return ares_framebuffer_layout(new_state->fb, &address, &pitch);
+	}
 	ret = drm_atomic_helper_check_plane_state(new_state, crtc_state,
-			DRM_PLANE_NO_SCALING, DRM_PLANE_NO_SCALING, false, false);
+			DRM_PLANE_NO_SCALING, DRM_PLANE_NO_SCALING,
+			true, false);
 	if (ret || !new_state->visible)
 		return ret;
-	if (new_state->src_x || new_state->src_y ||
-	    new_state->src_w != 1080U << 16 || new_state->src_h != 2400U << 16)
-		return -EINVAL;
-	return ares_framebuffer_layout(new_state->fb, &address, &pitch);
+	return ares_overlay_layout(new_state, &address, &pitch);
 }
 
-static const struct drm_plane_helper_funcs ares_lk_primary_plane_helper_funcs = {
+static const struct drm_plane_helper_funcs ares_lk_plane_helper_funcs = {
 	.prepare_fb = drm_gem_plane_helper_prepare_fb,
 	.atomic_check = ares_plane_check,
 	.atomic_update = ares_plane_update,
 	.atomic_disable = ares_plane_disable,
 };
 
-static const struct drm_plane_funcs ares_lk_primary_plane_funcs = {
+static const struct drm_plane_funcs ares_lk_plane_funcs = {
 	.update_plane = drm_atomic_helper_update_plane,
 	.disable_plane = drm_atomic_helper_disable_plane,
 	.reset = drm_atomic_helper_plane_reset,
@@ -877,8 +994,57 @@ static const struct drm_plane_funcs ares_lk_primary_plane_funcs = {
 	.destroy = drm_plane_cleanup,
 };
 
+static int ares_plane_create_properties(struct drm_plane *plane,
+					unsigned int zpos)
+{
+	int ret;
+
+	ret = drm_plane_create_zpos_immutable_property(plane, zpos);
+	if (ret)
+		return ret;
+	ret = drm_plane_create_alpha_property(plane);
+	if (ret)
+		return ret;
+	return drm_plane_create_blend_mode_property(plane,
+			BIT(DRM_MODE_BLEND_PREMULTI) |
+			BIT(DRM_MODE_BLEND_COVERAGE) |
+			BIT(DRM_MODE_BLEND_PIXEL_NONE));
+}
+
+static u8 ares_alpha8(u32 alpha)
+{
+	if (alpha >= 0xffff)
+		return 0xff;
+	return (u8)((alpha * 255U + 32767U) / 65535U);
+}
+
+static int ares_overlay_layer(struct drm_plane_state *ps, int hw_layer,
+			      struct ares_ovl_layer *layer)
+{
+	u32 address, pitch;
+	int ret;
+
+	ret = ares_overlay_layout(ps, &address, &pitch);
+	if (ret)
+		return ret;
+	memset(layer, 0, sizeof(*layer));
+	layer->enable = true;
+	layer->index = hw_layer;
+	layer->addr = address;
+	layer->pitch = pitch;
+	layer->format = ps->fb->format->format;
+	layer->alpha = ares_alpha8(ps->alpha);
+	layer->blend = ps->pixel_blend_mode;
+	layer->has_alpha = ps->fb->format->has_alpha;
+	layer->src_w = (ps->src.x2 - ps->src.x1) >> 16;
+	layer->src_h = (ps->src.y2 - ps->src.y1) >> 16;
+	layer->dst_x = ps->dst.x1;
+	layer->dst_y = ps->dst.y1;
+	return 0;
+}
+
 static void ares_crtc_panel(struct drm_crtc *crtc, struct drm_atomic_state *state,
-			    bool on)
+			    bool on, u32 target_fps)
 {
 	struct ares_lk_device *sdev = container_of(crtc->dev, struct ares_lk_device, sysfb.dev);
 	int ret, idx;
@@ -889,7 +1055,7 @@ static void ares_crtc_panel(struct drm_crtc *crtc, struct drm_atomic_state *stat
 	}
 	if (!on)
 		ares_scanout_flush(sdev, true);
-	ret = ares_retained_panel(sdev->retained, on);
+	ret = ares_retained_panel(sdev->retained, on, target_fps);
 	if (ret) {
 		ares_latch_fault(sdev, ret);
 		ares_cancel_frame_events(state, ret);
@@ -916,12 +1082,15 @@ static void ares_crtc_disable_vblank(struct drm_crtc *crtc)
 static void ares_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_state *state)
 {
 	struct ares_lk_device *sdev = container_of(crtc->dev, struct ares_lk_device, sysfb.dev);
+	struct drm_plane_state *active[ARES_PLANE_NUM] = { };
+	struct drm_crtc_state *old_crtc_state, *new_crtc_state;
 	struct drm_pending_vblank_event *event = NULL;
-	struct drm_pending_vblank_event *old_ev = NULL;
-	struct drm_framebuffer *old_fb = NULL;
-	bool has_staged = false;
+	struct ares_frame frame = { };
+	struct ares_frame old_frame = { };
+	bool have_frame = false;
+	bool planes_touched = false;
 	bool need_sync = false;
-	bool need_drain = false;
+	int i, n_active = 0, ret = 0;
 	unsigned long flags;
 
 	spin_lock_irqsave(&crtc->dev->event_lock, flags);
@@ -929,52 +1098,183 @@ static void ares_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_stat
 	crtc->state->event = NULL;
 	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 
+	ret = READ_ONCE(sdev->retained->fault);
+	if (ret) {
+		ares_fail_vblank_event(&sdev->sysfb.dev, event, ret);
+		ares_cancel_frame_events(state, ret);
+		return;
+	}
+
+	old_crtc_state = drm_atomic_get_old_crtc_state(state, crtc);
+	new_crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
+	if (!new_crtc_state || !new_crtc_state->active) {
+		if (event)
+			ares_send_vblank_event(crtc, event);
+		return;
+	}
+
+	for (i = 0; i < ARES_PLANE_NUM; i++) {
+		struct drm_plane *plane = ares_plane_by_index(sdev, i);
+		struct drm_plane_state *ps =
+			drm_atomic_get_new_plane_state(state, plane);
+
+		if (ps)
+			planes_touched = true;
+		else
+			ps = plane->state;
+		if (!ps || ps->crtc != crtc || !ps->fb || !ps->visible)
+			continue;
+		active[i] = ps;
+		n_active++;
+	}
+
+	if (!planes_touched || !n_active) {
+		if (event)
+			ares_send_vblank_event(crtc, event);
+		return;
+	}
+
 	/*
-	 * If a previous queued frame is still waiting for an in-flight scanout
-	 * to finish, flush the worker first so we never signal a superseded
-	 * OUT_FENCE while the active scanout buffer is still being read by OVL0.
+	 * With drm_atomic_helper_commit_tail_rpm(), ares_crtc_enable() has
+	 * already woken the panel (or switched MIPI rate/FPS) and re-enabled
+	 * vblank before commit_planes() reaches here.  Wake-up and modeset
+	 * frames finish synchronously so brightness unblanks only after the
+	 * first awake frame is committed into panel GRAM.
+	 */
+	need_sync = !old_crtc_state || !old_crtc_state->active ||
+		    drm_atomic_crtc_needs_modeset(new_crtc_state) ||
+		    !sdev->scanout_worker;
+
+	/*
+	 * A single opaque PRIMARY plane keeps the proven legacy OVL0 layer1
+	 * scanout path byte-for-byte.  Two or more layers, a lone overlay, or
+	 * a single layer that needs coverage/plane-alpha blending uses the
+	 * full OVL0 L0..L3 multi-plane path with zpos 0..3 mapped to physical
+	 * layers L0..L3.  Premultiplied pixels over the opaque black
+	 * background are identical to the legacy constant-blend path.
+	 */
+	if (n_active == 1 && active[0] &&
+	    active[0]->alpha == DRM_BLEND_ALPHA_OPAQUE &&
+	    active[0]->pixel_blend_mode != DRM_MODE_BLEND_COVERAGE) {
+		struct drm_plane_state *ps = active[0];
+		u32 address, pitch;
+
+		ret = ares_framebuffer_layout(ps->fb, &address, &pitch);
+		if (!ret)
+			ret = ares_wait_gpu_fence(sdev, ps->fb);
+		if (!ret) {
+			frame.multi = false;
+			frame.addr = address;
+			frame.pitch = pitch;
+			frame.format = ps->fb->format->format;
+			frame.opaque = true;
+			frame.fbs[0] = ps->fb;
+			drm_framebuffer_get(ps->fb);
+		}
+	} else {
+		frame.multi = true;
+		for (i = 0; i < ARES_PLANE_NUM; i++) {
+			struct ares_ovl_layer *layer = &frame.layers[i];
+			struct drm_plane_state *ps = active[i];
+
+			if (!ps)
+				continue;
+			if (i == 0) {
+				u32 address, pitch;
+
+				ret = ares_framebuffer_layout(ps->fb, &address,
+							      &pitch);
+				if (ret)
+					break;
+				memset(layer, 0, sizeof(*layer));
+				layer->enable = true;
+				layer->index = 0;
+				layer->addr = address;
+				layer->pitch = pitch;
+				layer->format = ps->fb->format->format;
+				layer->alpha = ares_alpha8(ps->alpha);
+				layer->blend = ps->pixel_blend_mode;
+				layer->has_alpha = ps->fb->format->has_alpha;
+				layer->src_w = 1080;
+				layer->src_h = 2400;
+				layer->dst_x = 0;
+				layer->dst_y = 0;
+			} else {
+				ret = ares_overlay_layer(ps, i, layer);
+				if (ret)
+					break;
+			}
+			ret = ares_wait_gpu_fence(sdev, ps->fb);
+			if (ret)
+				break;
+			frame.fbs[i] = ps->fb;
+			drm_framebuffer_get(ps->fb);
+		}
+	}
+	if (!ret) {
+		frame.valid = true;
+		have_frame = true;
+	} else if (ret == -ETIMEDOUT) {
+		/*
+		 * Transient GPU write-fence wait timeout: do not scan the
+		 * unfinished buffer, but also do not latch a permanent fault.
+		 * The panel keeps showing the previously scanned frame and the
+		 * next commit retries; HWC still sees a failed OUT_FENCE.
+		 */
+		ares_frame_put_fbs(&frame);
+		ares_fail_vblank_event(&sdev->sysfb.dev, event, ret);
+		ares_cancel_frame_events(state, ret);
+		drm_warn_once(crtc->dev,
+			      "retained DSI frame skipped: GPU fence timeout; keeping previous frame\n");
+		return;
+	} else {
+		ares_frame_put_fbs(&frame);
+		ares_latch_fault(sdev, ret);
+		ares_fail_vblank_event(&sdev->sysfb.dev, event, ret);
+		ares_cancel_frame_events(state, ret);
+		drm_err_once(crtc->dev, "retained DSI frame failed: %d; scanout stopped\n", ret);
+		return;
+	}
+
+	if (!have_frame) {
+		if (event)
+			ares_send_vblank_event(crtc, event);
+		return;
+	}
+
+	frame.event = event;
+	frame.need_sync = need_sync;
+
+	/*
+	 * A queued frame has not been handed to the hardware yet (the worker
+	 * only pops it under scanout_lock when it starts the next scanout), so
+	 * it can be superseded immediately: its event is completed below and
+	 * its buffers are released.  Flushing the worker here used to block
+	 * the committing thread until the queued frame's full TE + DSI
+	 * transfer finished (~8-16 ms at 120 Hz), making every double-commit
+	 * miss the next TE.
 	 */
 	spin_lock_irqsave(&sdev->scanout_lock, flags);
-	need_drain = sdev->staged_valid && sdev->queued_valid && sdev->scanout_worker;
-	spin_unlock_irqrestore(&sdev->scanout_lock, flags);
-	if (unlikely(need_drain))
-		kthread_flush_work(&sdev->scanout_work);
-
-	spin_lock_irqsave(&sdev->scanout_lock, flags);
-	if (sdev->staged_valid) {
-		has_staged = true;
-		need_sync = sdev->staged_need_sync;
-		if (sdev->queued_valid) {
-			old_fb = sdev->queued_fb;
-			old_ev = sdev->queued_event;
-		}
-		sdev->queued_fb = sdev->staged_fb;
-		sdev->queued_event = event;
-		sdev->queued_addr = sdev->staged_addr;
-		sdev->queued_pitch = sdev->staged_pitch;
-		sdev->queued_format = sdev->staged_format;
-		sdev->queued_opaque = sdev->staged_opaque;
-		sdev->queued_valid = true;
-		sdev->staged_fb = NULL;
-		sdev->staged_valid = false;
+	if (sdev->queued_valid) {
+		old_frame = sdev->queued_frame;
+		memset(&sdev->queued_frame, 0, sizeof(sdev->queued_frame));
 	}
+	sdev->queued_frame = frame;
+	sdev->queued_valid = true;
 	spin_unlock_irqrestore(&sdev->scanout_lock, flags);
 
-	if (old_fb)
-		drm_framebuffer_put(old_fb);
-	if (old_ev)
-		ares_send_vblank_event(crtc, old_ev);
+	if (old_frame.valid) {
+		ares_frame_put_fbs(&old_frame);
+		if (old_frame.event)
+			ares_send_vblank_event(crtc, old_frame.event);
+	}
 
-	if (has_staged) {
-		if (sdev->scanout_worker) {
-			kthread_queue_work(sdev->scanout_worker, &sdev->scanout_work);
-			if (need_sync)
-				kthread_flush_work(&sdev->scanout_work);
-		} else {
-			ares_scanout_work_fn(&sdev->scanout_work);
-		}
-	} else if (event) {
-		ares_send_vblank_event(crtc, event);
+	if (sdev->scanout_worker) {
+		kthread_queue_work(sdev->scanout_worker, &sdev->scanout_work);
+		if (need_sync)
+			kthread_flush_work(&sdev->scanout_work);
+	} else {
+		ares_scanout_work_fn(&sdev->scanout_work);
 	}
 }
 
@@ -986,10 +1286,10 @@ static void ares_crtc_enable(struct drm_crtc *crtc, struct drm_atomic_state *sta
 	int fps = drm_mode_vrefresh(&new_crtc_state->mode);
 	u32 target_fps = (fps >= 90) ? 120 : 60;
 
-	/* Ensure any pending/wake-up scanout finishes before panel/MIPI state change. */
+	/* Ensure any prior scanout finishes before panel/MIPI state change. */
 	ares_scanout_flush(sdev, false);
 	if (!old_crtc_state || !old_crtc_state->active)
-		ares_crtc_panel(crtc, state, true);
+		ares_crtc_panel(crtc, state, true, target_fps);
 	(void)ares_retained_set_panel_fps(sdev->retained, target_fps);
 	if (drm_dev_has_vblank(crtc->dev)) {
 		drm_calc_timestamping_constants(crtc, &new_crtc_state->mode);
@@ -1009,7 +1309,16 @@ static void ares_crtc_disable(struct drm_crtc *crtc, struct drm_atomic_state *st
 	/* Seamless 60Hz <-> 120Hz mode switch keeps display powered on */
 	if (seamless)
 		return;
-	ares_crtc_panel(crtc, state, false);
+	ares_crtc_panel(crtc, state, false, 0);
+	/*
+	 * With commit_tail_rpm(), commit_planes(ACTIVE_ONLY) skips plane_disable
+	 * when the CRTC powers off, so restore static LK OVL0 regs and drop
+	 * Android framebuffer refs here while the panel and DSI are idle.
+	 */
+	if (!READ_ONCE(sdev->retained->fault)) {
+		if (!ares_retained_restore(sdev->retained))
+			ares_release_scanout(sdev);
+	}
 }
 
 static enum drm_mode_status ares_crtc_mode_valid(struct drm_crtc *crtc,
@@ -1029,9 +1338,23 @@ static int ares_crtc_check(struct drm_crtc *crtc, struct drm_atomic_state *state
 {
 	struct ares_lk_device *sdev = container_of(crtc->dev, struct ares_lk_device, sysfb.dev);
 	int fault = READ_ONCE(sdev->retained->fault);
+	int i, active = 0;
 
 	if (fault)
 		return fault;
+	/* OVL0 has exactly four physical layers; never accept more active planes. */
+	for (i = 0; i < ARES_PLANE_NUM; i++) {
+		struct drm_plane *plane = ares_plane_by_index(sdev, i);
+		struct drm_plane_state *ps =
+			drm_atomic_get_new_plane_state(state, plane);
+
+		if (!ps)
+			ps = plane->state;
+		if (ps && ps->crtc == crtc && ps->fb && ps->visible)
+			active++;
+	}
+	if (active > ARES_OVL_MAX_LAYERS)
+		return -EINVAL;
 	return drm_sysfb_crtc_helper_atomic_check(crtc, state);
 }
 
@@ -1118,6 +1441,47 @@ static const struct drm_mode_config_funcs ares_lk_mode_config_funcs = {
 	DRM_SYSFB_MODE_CONFIG_FUNCS,
 };
 
+static void ares_atomic_commit_tail(struct drm_atomic_state *state)
+{
+	struct drm_device *dev = state->dev;
+	struct drm_crtc *crtc;
+	struct drm_crtc_state *new_crtc_state;
+	int i;
+
+	drm_atomic_helper_commit_modeset_disables(dev, state);
+	drm_atomic_helper_commit_modeset_enables(dev, state);
+	drm_atomic_helper_commit_planes(dev, state,
+					DRM_PLANE_COMMIT_ACTIVE_ONLY);
+	drm_atomic_helper_fake_vblank(state);
+
+	/*
+	 * commit_planes(ACTIVE_ONLY) skips atomic_flush() on inactive CRTCs,
+	 * and drm_atomic_helper_fake_vblank() skips CRTCs with no_vblank=false.
+	 * Complete any pending event on inactive CRTCs here so flip_done never
+	 * stalls the next wake-up commit for 10s.
+	 */
+	for_each_new_crtc_in_state(state, crtc, new_crtc_state, i) {
+		unsigned long flags;
+
+		if (new_crtc_state->active)
+			continue;
+		spin_lock_irqsave(&dev->event_lock, flags);
+		if (new_crtc_state->event) {
+			drm_crtc_send_vblank_event(crtc, new_crtc_state->event);
+			new_crtc_state->event = NULL;
+		}
+		spin_unlock_irqrestore(&dev->event_lock, flags);
+	}
+
+	drm_atomic_helper_commit_hw_done(state);
+	drm_atomic_helper_wait_for_vblanks(dev, state);
+	drm_atomic_helper_cleanup_planes(dev, state);
+}
+
+static const struct drm_mode_config_helper_funcs ares_lk_mode_config_helper_funcs = {
+	.atomic_commit_tail = ares_atomic_commit_tail,
+};
+
 /*
  * Init / Cleanup
  */
@@ -1166,7 +1530,7 @@ static struct ares_lk_device *ares_lk_device_create(struct drm_driver *drv,
 	struct drm_encoder *encoder;
 	struct drm_connector *connector;
 	size_t nformats;
-	int ret;
+	int i, ret;
 
 	sdev = devm_drm_dev_alloc(&pdev->dev, drv, struct ares_lk_device, sysfb.dev);
 	if (IS_ERR(sdev))
@@ -1296,6 +1660,7 @@ static struct ares_lk_device *ares_lk_device_create(struct drm_driver *drv,
 	dev->mode_config.max_height = height;
 	dev->mode_config.preferred_depth = format->depth;
 	dev->mode_config.funcs = &ares_lk_mode_config_funcs;
+	dev->mode_config.helper_private = &ares_lk_mode_config_helper_funcs;
 
 	/* Primary plane */
 
@@ -1306,13 +1671,16 @@ static struct ares_lk_device *ares_lk_device_create(struct drm_driver *drv,
 	nformats = 4;
 
 	primary_plane = &sdev->primary_plane;
-	ret = drm_universal_plane_init(dev, primary_plane, 0, &ares_lk_primary_plane_funcs,
+	ret = drm_universal_plane_init(dev, primary_plane, 0, &ares_lk_plane_funcs,
 				       sdev->formats, nformats,
-				       ares_lk_primary_plane_format_modifiers,
+				       ares_lk_plane_format_modifiers,
 				       DRM_PLANE_TYPE_PRIMARY, NULL);
 	if (ret)
 		return ERR_PTR(ret);
-	drm_plane_helper_add(primary_plane, &ares_lk_primary_plane_helper_funcs);
+	drm_plane_helper_add(primary_plane, &ares_lk_plane_helper_funcs);
+	ret = ares_plane_create_properties(primary_plane, 0);
+	if (ret)
+		return ERR_PTR(ret);
 	drm_plane_enable_fb_damage_clips(primary_plane);
 
 	/* CRTC */
@@ -1323,6 +1691,24 @@ static struct ares_lk_device *ares_lk_device_create(struct drm_driver *drv,
 	if (ret)
 		return ERR_PTR(ret);
 	drm_crtc_helper_add(crtc, &ares_lk_crtc_helper_funcs);
+
+	/* Overlay planes (OVL0 layers L1..L3, immutable zpos 1..3) */
+
+	for (i = 0; i < ARES_PLANE_NUM - 1; i++) {
+		struct drm_plane *overlay = &sdev->overlay_planes[i];
+
+		ret = drm_universal_plane_init(dev, overlay, drm_crtc_mask(crtc),
+					       &ares_lk_plane_funcs,
+					       sdev->formats, nformats,
+					       ares_lk_plane_format_modifiers,
+					       DRM_PLANE_TYPE_OVERLAY, NULL);
+		if (ret)
+			return ERR_PTR(ret);
+		drm_plane_helper_add(overlay, &ares_lk_plane_helper_funcs);
+		ret = ares_plane_create_properties(overlay, i + 1);
+		if (ret)
+			return ERR_PTR(ret);
+	}
 
 	/* Encoder */
 
@@ -1411,9 +1797,9 @@ static struct drm_driver ares_lk_driver = {
  * Platform driver
  */
 
-static bool enable;
+static bool enable = true;
 module_param(enable, bool, 0400);
-MODULE_PARM_DESC(enable, "Allow explicit driver_override handoff after retained-state review");
+MODULE_PARM_DESC(enable, "Enable retained-display DRM driver binding via DT match");
 
 static int ares_lk_probe(struct platform_device *pdev)
 {
@@ -1461,7 +1847,7 @@ static void ares_lk_remove(struct platform_device *pdev)
 		sdev->scanout_worker = NULL;
 	}
 	drm_dev_unplug(dev);
-	if (sdev->scanout_fb || sdev->pending_fb)
+	if (sdev->scanout_frame.valid || sdev->pending_frame.valid)
 		drm_err(dev, "retained DMA buffers kept pinned after unplug; reboot to reclaim\n");
 }
 
@@ -1493,6 +1879,104 @@ static struct platform_driver ares_lk_platform_driver = {
 };
 
 #include "module_lifecycle.inc"
+
+static DEFINE_MUTEX(ares_disp_als_lock);
+static ares_disp_als_cb_t ares_disp_als_cb;
+static u32 ares_disp_als_brightness = 1023;
+static u32 ares_disp_als_fps = 60;
+static bool ares_disp_als_panel_on = true;
+
+void ares_disp_notify_als(u32 brightness, u32 fps, bool panel_on)
+{
+	ares_disp_als_cb_t cb;
+
+	mutex_lock(&ares_disp_als_lock);
+	ares_disp_als_brightness = brightness;
+	ares_disp_als_fps = fps;
+	ares_disp_als_panel_on = panel_on;
+	cb = ares_disp_als_cb;
+	if (cb)
+		cb(brightness, fps, panel_on);
+	mutex_unlock(&ares_disp_als_lock);
+}
+
+void ares_disp_register_als_cb(ares_disp_als_cb_t cb)
+{
+	mutex_lock(&ares_disp_als_lock);
+	ares_disp_als_cb = cb;
+	if (cb)
+		cb(ares_disp_als_brightness, ares_disp_als_fps,
+		   ares_disp_als_panel_on);
+	mutex_unlock(&ares_disp_als_lock);
+}
+EXPORT_SYMBOL_GPL(ares_disp_register_als_cb);
+
+void ares_disp_unregister_als_cb(ares_disp_als_cb_t cb)
+{
+	mutex_lock(&ares_disp_als_lock);
+	if (ares_disp_als_cb == cb)
+		ares_disp_als_cb = NULL;
+	mutex_unlock(&ares_disp_als_lock);
+}
+EXPORT_SYMBOL_GPL(ares_disp_unregister_als_cb);
+
+static DEFINE_MUTEX(ares_disp_dvfsrc_lock);
+static ares_disp_dvfsrc_cb_t ares_disp_dvfsrc_cb;
+static ares_disp_dvfsrc_status_cb_t ares_disp_dvfsrc_status_cb;
+static bool ares_disp_dvfsrc_panel_on = true;
+static u32 ares_disp_dvfsrc_fps = 120;
+
+void ares_disp_notify_dvfsrc(bool panel_on, u32 fps)
+{
+	ares_disp_dvfsrc_cb_t cb;
+
+	mutex_lock(&ares_disp_dvfsrc_lock);
+	ares_disp_dvfsrc_panel_on = panel_on;
+	ares_disp_dvfsrc_fps = fps ? fps : 60;
+	cb = ares_disp_dvfsrc_cb;
+	if (cb)
+		cb(ares_disp_dvfsrc_panel_on, ares_disp_dvfsrc_fps);
+	mutex_unlock(&ares_disp_dvfsrc_lock);
+}
+
+void ares_disp_register_dvfsrc_cb(ares_disp_dvfsrc_cb_t cb)
+{
+	mutex_lock(&ares_disp_dvfsrc_lock);
+	ares_disp_dvfsrc_cb = cb;
+	if (cb)
+		cb(ares_disp_dvfsrc_panel_on, ares_disp_dvfsrc_fps);
+	mutex_unlock(&ares_disp_dvfsrc_lock);
+}
+EXPORT_SYMBOL_GPL(ares_disp_register_dvfsrc_cb);
+
+void ares_disp_unregister_dvfsrc_cb(ares_disp_dvfsrc_cb_t cb)
+{
+	mutex_lock(&ares_disp_dvfsrc_lock);
+	if (ares_disp_dvfsrc_cb == cb)
+		ares_disp_dvfsrc_cb = NULL;
+	mutex_unlock(&ares_disp_dvfsrc_lock);
+}
+EXPORT_SYMBOL_GPL(ares_disp_unregister_dvfsrc_cb);
+
+void ares_disp_register_dvfsrc_status_cb(ares_disp_dvfsrc_status_cb_t cb)
+{
+	mutex_lock(&ares_disp_dvfsrc_lock);
+	ares_disp_dvfsrc_status_cb = cb;
+	mutex_unlock(&ares_disp_dvfsrc_lock);
+}
+EXPORT_SYMBOL_GPL(ares_disp_register_dvfsrc_status_cb);
+
+int ares_disp_get_dvfsrc_status(char *buf, size_t size)
+{
+	ares_disp_dvfsrc_status_cb_t cb;
+	int ret;
+
+	mutex_lock(&ares_disp_dvfsrc_lock);
+	cb = ares_disp_dvfsrc_status_cb;
+	ret = cb ? cb(buf, size) : scnprintf(buf, size, "unbound\n");
+	mutex_unlock(&ares_disp_dvfsrc_lock);
+	return ret;
+}
 
 MODULE_DESCRIPTION(DRIVER_DESC);
 MODULE_LICENSE("GPL v2");

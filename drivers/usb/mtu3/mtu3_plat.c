@@ -517,6 +517,20 @@ static int mtu3_suspend_common(struct device *dev, pm_message_t msg)
 
 	dev_dbg(dev, "%s\n", __func__);
 
+	/*
+	 * During s2idle with an active USB peripheral host (e.g. PC ADB),
+	 * keep the USB2 PHY/clocks alive and arm IRQ wake instead of
+	 * failing system suspend with -EBUSY. Unplugged / wall-charger
+	 * sessions (connected == false) still power down PHY & clocks fully.
+	 */
+	if (msg.event == PM_EVENT_SUSPEND && !ssusb->is_host &&
+	    ssusb->u3d && ssusb->u3d->connected) {
+		if (ssusb->u3d->irq > 0)
+			enable_irq_wake(ssusb->u3d->irq);
+		ssusb->suspend_kept_alive = true;
+		return 0;
+	}
+
 	switch (ssusb->dr_mode) {
 	case USB_DR_MODE_PERIPHERAL:
 		ret = ssusb_gadget_suspend(ssusb, msg);
@@ -560,6 +574,13 @@ static int mtu3_resume_common(struct device *dev, pm_message_t msg)
 	int ret;
 
 	dev_dbg(dev, "%s\n", __func__);
+
+	if (ssusb->suspend_kept_alive) {
+		if (ssusb->u3d && ssusb->u3d->irq > 0)
+			disable_irq_wake(ssusb->u3d->irq);
+		ssusb->suspend_kept_alive = false;
+		return 0;
+	}
 
 	ssusb_wakeup_set(ssusb, false);
 	ret = clk_bulk_prepare_enable(BULK_CLKS_CNT, ssusb->clks);

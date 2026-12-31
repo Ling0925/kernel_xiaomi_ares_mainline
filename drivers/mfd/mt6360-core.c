@@ -580,6 +580,8 @@ static int mt6360_probe(struct i2c_client *client)
 		return ret;
 	}
 
+	device_init_wakeup(&client->dev, true);
+
 	return 0;
 }
 

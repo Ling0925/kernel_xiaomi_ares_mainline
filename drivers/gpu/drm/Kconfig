@@ -413,6 +413,14 @@ config DRM_HYPERV
 
 	 If M is selected the module will be called hyperv_drm.
 
+config DRM_ARES_RETAINED
+	tristate "Xiaomi Redmi K40 Gaming (ares) retained LK DRM display"
+	depends on DRM && ARCH_MEDIATEK
+	select DRM_GEM_DMA_HELPER
+	help
+	  Retained DSI command-mode DRM scanout driver for Xiaomi Redmi K40 Gaming
+	  (ares / MT6893).
+
 # Separate option as not all DRM drivers use it
 config DRM_PANEL_BACKLIGHT_QUIRKS
 	tristate

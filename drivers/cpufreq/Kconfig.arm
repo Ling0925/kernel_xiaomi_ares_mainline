@@ -141,6 +141,13 @@ config ARM_MEDIATEK_CPUFREQ_HW
 	  The driver implements the cpufreq interface for this HW engine.
 	  Say Y if you want to support CPUFreq HW.
 
+config ARM_ARES_MT6893_CPUFREQ
+	tristate "Xiaomi Redmi K40 Gaming (ares) MT6893 CPUFreq driver"
+	depends on ARCH_MEDIATEK
+	help
+	  Direct APMIXED/PMIC CPUFreq driver with per-cluster OPP tables
+	  and thermal cpufreq_cooling for Xiaomi Redmi K40 Gaming (ares).
+
 config ARM_OMAP2PLUS_CPUFREQ
 	bool "TI OMAP2+"
 	depends on ARCH_OMAP2PLUS || COMPILE_TEST

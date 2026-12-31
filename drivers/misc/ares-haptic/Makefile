@@ -1,1 +1,1 @@
-obj-m += ares_aw8697.o
+obj-$(CONFIG_ARES_HAPTIC_AW8697) += ares_aw8697.o

@@ -95,7 +95,7 @@ static const struct scpsys_domain_data scpsys_domain_data_mt6893[] = {
 					0xb84, 0xb88, 0xb90),
 			BUS_PROT_WR_IGN(INFRA, BIT(6) | BIT(7), 0xbb8, 0xbbc, 0xbc4),
 		},
-		.caps = MTK_SCPD_MT6893_MD1,
+		.caps = MTK_SCPD_MT6893_MD1 | MTK_SCPD_ACTIVE_WAKEUP,
 	},
 	[MT6893_POWER_DOMAIN_CONN] = {
 		.name = "conn",
@@ -122,7 +122,7 @@ static const struct scpsys_domain_data scpsys_domain_data_mt6893[] = {
 				    MT8192_TOP_AXI_PROT_EN_2_CLR,
 				    MT8192_TOP_AXI_PROT_EN_2_STA1),
 		},
-		.caps = MTK_SCPD_KEEP_DEFAULT_OFF,
+		.caps = MTK_SCPD_KEEP_DEFAULT_OFF | MTK_SCPD_ACTIVE_WAKEUP,
 	},
 	[MT6893_POWER_DOMAIN_MFG0] = {
 		.name = "mfg0",
@@ -474,6 +474,7 @@ static const struct scpsys_domain_data scpsys_domain_data_mt6893[] = {
 				    MT8192_TOP_AXI_PROT_EN_2_CLR,
 				    MT8192_TOP_AXI_PROT_EN_2_STA1),
 		},
+		.caps = MTK_SCPD_ACTIVE_WAKEUP,
 	},
 	[MT6893_POWER_DOMAIN_ADSP] = {
 		.name = "audio",

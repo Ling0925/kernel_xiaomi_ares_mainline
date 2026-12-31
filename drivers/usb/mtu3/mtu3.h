@@ -262,6 +262,7 @@ struct ssusb_mtk {
 	struct dentry *dbgfs_root;
 	/* usb wakeup for host mode */
 	bool uwk_en;
+	bool suspend_kept_alive;
 	struct regmap *uwk;
 	u32 uwk_reg_base;
 	u32 uwk_vers;

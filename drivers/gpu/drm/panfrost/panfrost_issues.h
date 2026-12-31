@@ -135,6 +135,18 @@ enum panfrost_hw_issue {
 	/* Must issue a dummy job before starting real work to prevent hangs */
 	HW_ISSUE_TTRX_3485,
 
+	/* TTRX_921: shader power-off must be preceded by an L2 cache clean
+	 * (Mali DDK r32p1 mali_kbase_pm_driver.c:1583).
+	 */
+	HW_ISSUE_TTRX_921,
+
+	/* GPU2017_1336: L2 cache must not be powered off / needs special
+	 * handling on power down (Mali DDK r32p1
+	 * mali_kbase_pm_backend.c:206-224). Panfrost handles this today by
+	 * keeping the GPU powered (see panfrost_device_runtime_suspend()).
+	 */
+	HW_ISSUE_GPU2017_1336,
+
 	HW_ISSUE_END
 };
 
@@ -270,6 +282,8 @@ enum panfrost_hw_issue {
 	BIT_ULL(HW_ISSUE_TTRX_3076))
 
 #define hw_issues_g77_r0p1 (\
+	BIT_ULL(HW_ISSUE_TTRX_921) | \
+	BIT_ULL(HW_ISSUE_GPU2017_1336) | \
 	BIT_ULL(HW_ISSUE_TTRX_3485))
 
 static inline bool panfrost_has_hw_issue(const struct panfrost_device *pfdev,

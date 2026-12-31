@@ -62,69 +62,72 @@
 #define VPROC_MAX_UV		1050000
 #define VTRACK_MIN_DIFF_UV	100000
 #define VTRACK_MAX_DIFF_UV	250000
+/* Stock MT6893 4.14 (MAX_DIFF_VSRAM_VPROC - 8750*10 uV): 87.5 mV IR-droop guard band */
+#define VTRACK_STEP_DIFF_UV	162500
 
 struct ares_opp {
 	unsigned int freq_khz;
 	int vproc_uv;
+	u8 posdiv_sel; /* 0 = /1, 1 = /2, 2 = /4 (exact stock MT6893 30G26G table) */
 };
 
 /* Official MT6893 Little (A55) OPP table (ascending: index 0..15 -> MTK desc 15..0) */
 static const struct ares_opp ares_ll_opps[] = {
-	{  500000,  650000 },
-	{  600000,  650000 },
-	{  675000,  668750 },
-	{  750000,  687500 },
-	{  850000,  712500 },
-	{  925000,  731250 },
-	{ 1000000,  750000 },
-	{ 1075000,  768750 },
-	{ 1250000,  812500 },
-	{ 1350000,  837500 },
-	{ 1450000,  862500 },
-	{ 1525000,  881250 },
-	{ 1625000,  906250 },
-	{ 1725000,  931250 },
-	{ 1800000,  950000 },
-	{ 2000000, 1000000 },
+	{  500000,  650000, 2 },
+	{  600000,  650000, 2 },
+	{  675000,  668750, 2 },
+	{  750000,  687500, 1 },
+	{  850000,  712500, 1 },
+	{  925000,  731250, 1 },
+	{ 1000000,  750000, 1 },
+	{ 1075000,  768750, 1 },
+	{ 1250000,  812500, 1 },
+	{ 1350000,  837500, 1 },
+	{ 1450000,  862500, 1 },
+	{ 1525000,  881250, 1 },
+	{ 1625000,  906250, 0 },
+	{ 1725000,  931250, 0 },
+	{ 1800000,  950000, 0 },
+	{ 2000000, 1000000, 0 },
 };
 
 /* Official MT6893 30G26G Big (A78 CPU 4..6) OPP table (index 0..14 -> MTK desc 14..0) */
 static const struct ares_opp ares_big_opps[] = {
-	{  700000,  668750 },
-	{  902000,  700000 },
-	{ 1046000,  725000 },
-	{ 1162000,  750000 },
-	{ 1335000,  787500 },
-	{ 1451000,  812500 },
-	{ 1537000,  831250 },
-	{ 1624000,  843750 },
-	{ 1740000,  868750 },
-	{ 1855000,  893750 },
-	{ 1985000,  925000 },
-	{ 2200000,  968750 },
-	{ 2354000, 1006250 },
-	{ 2507000, 1031250 },
-	{ 2600000, 1050000 },
+	{  700000,  668750, 2 },
+	{  902000,  700000, 1 },
+	{ 1046000,  725000, 1 },
+	{ 1162000,  750000, 1 },
+	{ 1335000,  787500, 1 },
+	{ 1451000,  812500, 1 },
+	{ 1537000,  831250, 1 },
+	{ 1624000,  843750, 0 },
+	{ 1740000,  868750, 0 },
+	{ 1855000,  893750, 0 },
+	{ 1985000,  925000, 0 },
+	{ 2200000,  968750, 0 },
+	{ 2354000, 1006250, 0 },
+	{ 2507000, 1031250, 0 },
+	{ 2600000, 1050000, 0 },
 };
 
 /* Official MT6893 30G26G Prime (A78 CPU 7) OPP table (index 0..15 -> MTK desc 15..0) */
 static const struct ares_opp ares_prime_opps[] = {
-	{  659000,  650000 },
-	{  921000,  693750 },
-	{ 1108000,  725000 },
-	{ 1258000,  750000 },
-	{ 1370000,  768750 },
-	{ 1482000,  787500 },
-	{ 1632000,  812500 },
-	{ 1820000,  843750 },
-	{ 1998000,  875000 },
-	{ 2141000,  900000 },
-	{ 2284000,  925000 },
-	{ 2463000,  956250 },
-	{ 2600000,  981250 },
-	{ 2713000, 1000000 },
-	{ 2892000, 1031250 },
-	{ 3000000, 1050000 },
+	{  659000,  650000, 2 },
+	{  921000,  693750, 1 },
+	{ 1108000,  725000, 1 },
+	{ 1258000,  750000, 1 },
+	{ 1370000,  768750, 1 },
+	{ 1482000,  787500, 1 },
+	{ 1632000,  812500, 0 },
+	{ 1820000,  843750, 0 },
+	{ 1998000,  875000, 0 },
+	{ 2141000,  900000, 0 },
+	{ 2284000,  925000, 0 },
+	{ 2463000,  956250, 0 },
+	{ 2600000,  981250, 0 },
+	{ 2713000, 1000000, 0 },
+	{ 2892000, 1031250, 0 },
+	{ 3000000, 1050000, 0 },
 };
 
 /*
@@ -132,22 +135,22 @@ static const struct ares_opp ares_prime_opps[] = {
  * matching MediaTek CCI_30G26G lookup indices; supplied by VPROC2/VSRAM2).
  */
 static const struct ares_opp ares_cci_opps[16] = {
-	{ 1700000, 1000000 }, /* 0 */
-	{ 1540000, 1000000 }, /* 1 */
-	{ 1400000, 1000000 }, /* 2 */
-	{ 1322000,  968750 }, /* 3 */
-	{ 1288000,  950000 }, /* 4 */
-	{ 1255000,  937500 }, /* 5 */
-	{ 1182000,  906250 }, /* 6 */
-	{ 1092000,  868750 }, /* 7 */
-	{ 1021000,  837500 }, /* 8 */
-	{  949000,  812500 }, /* 9 */
-	{  895000,  787500 }, /* 10 */
-	{  824000,  756250 }, /* 11 */
-	{  770000,  737500 }, /* 12 */
-	{  716000,  718750 }, /* 13 */
-	{  627000,  687500 }, /* 14 */
-	{  520000,  650000 }, /* 15 */
+	{ 1700000, 1000000, 0 }, /* 0 */
+	{ 1540000, 1000000, 1 }, /* 1 */
+	{ 1400000, 1000000, 1 }, /* 2 */
+	{ 1322000,  968750, 1 }, /* 3 */
+	{ 1288000,  950000, 1 }, /* 4 */
+	{ 1255000,  937500, 1 }, /* 5 */
+	{ 1182000,  906250, 1 }, /* 6 */
+	{ 1092000,  868750, 1 }, /* 7 */
+	{ 1021000,  837500, 1 }, /* 8 */
+	{  949000,  812500, 1 }, /* 9 */
+	{  895000,  787500, 1 }, /* 10 */
+	{  824000,  756250, 1 }, /* 11 */
+	{  770000,  737500, 1 }, /* 12 */
+	{  716000,  718750, 2 }, /* 13 */
+	{  627000,  687500, 2 }, /* 14 */
+	{  520000,  650000, 2 }, /* 15 */
 };
 
 /*
@@ -259,26 +262,21 @@ static unsigned int ares_pll_get_khz(void __iomem *apmixed, u32 offset)
 	return (unsigned int)(vco_khz >> posdiv_sel);
 }
 
-static void ares_pll_calc(unsigned int target_khz, u32 *posdiv_out, u32 *dds_out)
+static u32 ares_pll_dds(unsigned int target_khz, u32 posdiv_sel)
 {
-	u32 posdiv_sel = 0;
-	u64 vco_khz;
+	u64 vco_khz = (u64)target_khz << posdiv_sel;
 
-	while (posdiv_sel < 2 && ((u64)target_khz << posdiv_sel) < PLL_VCO_MIN_KHZ)
-		posdiv_sel++;
-
-	vco_khz = (u64)target_khz << posdiv_sel;
-	*posdiv_out = posdiv_sel;
-	*dds_out = (u32)div_u64(vco_khz << 14, PLL_FIN_KHZ) & PLL_PCW_MASK;
+	return (u32)div_u64(vco_khz << 14, PLL_FIN_KHZ) & PLL_PCW_MASK;
 }
 
-static void ares_pll_set_khz(void __iomem *apmixed, const u32 *offsets,
-			     unsigned int nr_plls, unsigned int target_khz)
+static void ares_pll_set_opp(void __iomem *apmixed, const u32 *offsets,
+			     unsigned int nr_plls, const struct ares_opp *opp)
 {
-	u32 posdiv_sel, dds, cur_posdiv, val;
+	u32 posdiv_sel = opp->posdiv_sel;
+	u32 dds = ares_pll_dds(opp->freq_khz, posdiv_sel);
+	u32 cur_posdiv, val;
 	unsigned int i;
 
-	ares_pll_calc(target_khz, &posdiv_sel, &dds);
 	cur_posdiv = (readl_relaxed(apmixed + offsets[0]) & PLL_POSDIV_MASK)
 			>> PLL_POSDIV_SHIFT;
 
@@ -290,16 +288,18 @@ static void ares_pll_set_khz(void __iomem *apmixed, const u32 *offsets,
 			      (posdiv_sel << PLL_POSDIV_SHIFT);
 			writel(val, apmixed + offsets[i]);
 		}
-		udelay(2);
+		(void)readl(apmixed + offsets[nr_plls - 1]);
+		udelay(5);
 	}
 
-	/* Update DDS with CHG strobe. */
+	/* Update DDS with CHG strobe and flush posted write before settling. */
 	for (i = 0; i < nr_plls; i++) {
 		val = readl_relaxed(apmixed + offsets[i]);
 		val = (val & ~PLL_PCW_MASK) | dds | PLL_PCW_CHG_BIT;
 		writel(val, apmixed + offsets[i]);
 	}
-	udelay(25);
+	(void)readl(apmixed + offsets[nr_plls - 1]);
+	udelay(30);
 
 	/* Raising clock: decrease post-divider AFTER VCO has settled. */
 	if (posdiv_sel < cur_posdiv) {
@@ -309,29 +309,32 @@ static void ares_pll_set_khz(void __iomem *apmixed, const u32 *offsets,
 			      (posdiv_sel << PLL_POSDIV_SHIFT);
 			writel(val, apmixed + offsets[i]);
 		}
-		udelay(2);
+		(void)readl(apmixed + offsets[nr_plls - 1]);
+		udelay(5);
 	}
 }
 
 /*
  * Program two independent PLLs (ARMPLL_LL + CCIPLL) concurrently so both
- * settle during a single 25 us window instead of 50 us back-to-back.
+ * settle during a single 30 us window instead of back-to-back.
  */
 static void ares_pll_set_pair(void __iomem *apmixed,
-			      u32 off0, unsigned int khz0,
-			      u32 off1, unsigned int khz1)
+			      u32 off0, const struct ares_opp *opp0,
+			      u32 off1, const struct ares_opp *opp1)
 {
 	u32 p0 = 0, d0 = 0, c0 = 0, p1 = 0, d1 = 0, c1 = 0, val;
 	bool up0 = false, up1 = false, dn0 = false, dn1 = false;
 
-	if (khz0) {
-		ares_pll_calc(khz0, &p0, &d0);
+	if (opp0) {
+		p0 = opp0->posdiv_sel;
+		d0 = ares_pll_dds(opp0->freq_khz, p0);
 		c0 = (readl_relaxed(apmixed + off0) & PLL_POSDIV_MASK) >> PLL_POSDIV_SHIFT;
 		up0 = p0 > c0;
 		dn0 = p0 < c0;
 	}
-	if (khz1) {
-		ares_pll_calc(khz1, &p1, &d1);
+	if (opp1) {
+		p1 = opp1->posdiv_sel;
+		d1 = ares_pll_dds(opp1->freq_khz, p1);
 		c1 = (readl_relaxed(apmixed + off1) & PLL_POSDIV_MASK) >> PLL_POSDIV_SHIFT;
 		up1 = p1 > c1;
 		dn1 = p1 < c1;
@@ -348,20 +351,22 @@ static void ares_pll_set_pair(void __iomem *apmixed,
 			writel((val & ~PLL_POSDIV_MASK) | (p1 << PLL_POSDIV_SHIFT),
 			       apmixed + off1);
 		}
-		udelay(2);
+		(void)readl(apmixed + (up1 ? off1 : off0));
+		udelay(5);
 	}
 
-	if (khz0) {
+	if (opp0) {
 		val = readl_relaxed(apmixed + off0);
 		writel((val & ~PLL_PCW_MASK) | d0 | PLL_PCW_CHG_BIT,
 		       apmixed + off0);
 	}
-	if (khz1) {
+	if (opp1) {
 		val = readl_relaxed(apmixed + off1);
 		writel((val & ~PLL_PCW_MASK) | d1 | PLL_PCW_CHG_BIT,
 		       apmixed + off1);
 	}
-	udelay(25);
+	(void)readl(apmixed + (opp1 ? off1 : off0));
+	udelay(30);
 
 	if (dn0 || dn1) {
 		if (dn0) {
@@ -374,8 +379,21 @@ static void ares_pll_set_pair(void __iomem *apmixed,
 			writel((val & ~PLL_POSDIV_MASK) | (p1 << PLL_POSDIV_SHIFT),
 			       apmixed + off1);
 		}
-		udelay(2);
+		(void)readl(apmixed + (dn1 ? off1 : off0));
+		udelay(5);
 	}
+}
+
+static void ares_refresh_rail_cache(struct ares_rail *rail)
+{
+	int v;
+
+	v = regulator_get_voltage(rail->vproc);
+	if (v > 0)
+		rail->cur_vproc_uv = v;
+	v = regulator_get_voltage(rail->vsram);
+	if (v > 0)
+		rail->cur_vsram_uv = v;
 }
 
 static int ares_set_rail_volt(struct ares_cpufreq_priv *priv,
@@ -409,12 +427,15 @@ static int ares_set_rail_volt(struct ares_cpufreq_priv *priv,
 
 	do {
 		if (cur_vproc <= new_vproc) {
-			next_vsram = clamp(cur_vproc + VTRACK_MAX_DIFF_UV,
+			next_vsram = clamp(cur_vproc + VTRACK_STEP_DIFF_UV,
 					   VSRAM_MIN_UV, new_vsram);
 			ret = regulator_set_voltage(rail->vsram, next_vsram,
 						    VSRAM_MAX_UV);
-			if (ret)
+			if (ret) {
+				ares_refresh_rail_cache(rail);
 				return ret;
+			}
+			udelay(10);
 
 			if (next_vsram == VSRAM_MAX_UV ||
 			    new_vsram == VSRAM_MIN_UV)
@@ -428,15 +449,30 @@ static int ares_set_rail_volt(struct ares_cpufreq_priv *priv,
 			if (ret) {
 				regulator_set_voltage(rail->vsram, cur_vsram,
 						      VSRAM_MAX_UV);
+				ares_refresh_rail_cache(rail);
 				return ret;
 			}
+			udelay(10);
 		} else {
+			/*
+			 * Mirror stock MT6893 4.14 downward stepping: hold an 87.5 mV
+			 * guard band above the 850 mV VSRAM floor, and step cleanly
+			 * to 650 mV once VSRAM reaches the floor (200 mV <= 250 mV).
+			 */
+			int ref_vsram = (cur_vsram <= VSRAM_MIN_UV) ?
+					(cur_vproc + VTRACK_MIN_DIFF_UV) : cur_vsram;
+
 			next_vproc = max(new_vproc,
+					 ref_vsram - VTRACK_STEP_DIFF_UV);
+			next_vproc = max(next_vproc,
 					 cur_vsram - VTRACK_MAX_DIFF_UV);
 			ret = regulator_set_voltage(rail->vproc, next_vproc,
 						    VPROC_MAX_UV);
-			if (ret)
+			if (ret) {
+				ares_refresh_rail_cache(rail);
 				return ret;
+			}
+			udelay(10);
 
 			if (next_vproc == new_vproc)
 				next_vsram = new_vsram;
@@ -449,8 +485,10 @@ static int ares_set_rail_volt(struct ares_cpufreq_priv *priv,
 			if (ret) {
 				regulator_set_voltage(rail->vproc, cur_vproc,
 						      VPROC_MAX_UV);
+				ares_refresh_rail_cache(rail);
 				return ret;
 			}
+			udelay(10);
 		}
 
 		cur_vproc = next_vproc;
@@ -460,13 +498,14 @@ static int ares_set_rail_volt(struct ares_cpufreq_priv *priv,
 		if (--retry < 0) {
 			dev_err(priv->dev, "%s: voltage tracking overflow\n",
 				rail->name);
+			ares_refresh_rail_cache(rail);
 			return -EINVAL;
 		}
 	} while (cur_vproc != new_vproc || cur_vsram != new_vsram);
 
-	/* Only need buck settling margin when ramping voltage up before PLL raise. */
+	/* Extra buck settling margin when ramping voltage up before PLL raise. */
 	if (new_vproc > orig_vproc)
-		udelay(15);
+		udelay(25);
 	return 0;
 }
 
@@ -488,12 +527,12 @@ static const struct ares_opp *ares_compute_cci_opp(struct ares_cpufreq_priv *pri
  * cci_mode changes. Always called WITHOUT holding bp_rail.lock so lock order
  * is strictly non-nested.
  */
-static void ares_sync_cci(struct ares_cpufreq_priv *priv)
+static int ares_sync_cci(struct ares_cpufreq_priv *priv)
 {
 	struct ares_rail *rail = &priv->ll_rail;
 	const struct ares_opp *cci_opp;
 	unsigned int ll_desc;
-	int cur_vproc, new_rail_uv, ret;
+	int cur_vproc, new_rail_uv, ret = 0;
 	u32 cci_off = CCIPLL_CON1;
 
 	mutex_lock(&rail->lock);
@@ -506,8 +545,10 @@ static void ares_sync_cci(struct ares_cpufreq_priv *priv)
 	cur_vproc = rail->cur_vproc_uv;
 	if (cur_vproc <= 0) {
 		cur_vproc = regulator_get_voltage(rail->vproc);
-		if (cur_vproc < 0)
+		if (cur_vproc < 0) {
+			ret = cur_vproc;
 			goto out;
+		}
 		rail->cur_vproc_uv = cur_vproc;
 	}
 
@@ -526,7 +567,7 @@ static void ares_sync_cci(struct ares_cpufreq_priv *priv)
 	}
 
 	if (cci_opp->freq_khz != priv->cci_cur_khz) {
-		ares_pll_set_khz(priv->apmixed, &cci_off, 1, cci_opp->freq_khz);
+		ares_pll_set_opp(priv->apmixed, &cci_off, 1, cci_opp);
 		priv->cci_cur_khz = cci_opp->freq_khz;
 		priv->cci_transitions++;
 	}
@@ -541,6 +582,7 @@ static void ares_sync_cci(struct ares_cpufreq_priv *priv)
 	}
 out:
 	mutex_unlock(&rail->lock);
+	return ret;
 }
 
 static struct ares_cluster *ares_cpu_to_cluster(unsigned int cpu)
@@ -570,14 +612,31 @@ static int ares_cpufreq_target_index(struct cpufreq_policy *policy,
 	struct ares_cluster *cl = policy->driver_data;
 	struct ares_rail *rail = cl->rail;
 	const struct ares_opp *opp, *cci_opp = NULL;
-	unsigned int cur_khz, desc, i;
+	unsigned int cur_khz, desc, old_desc, i;
 	int cur_vproc, new_rail_uv, pre_uv, ret = 0;
 	bool is_ll = (cl == &g_priv->ll);
+	bool raised_cci = false;
+	bool pll_committed = false;
 
 	if (index >= cl->nr_opps)
 		return -EINVAL;
 	opp = &cl->opps[index];
 	desc = cl->desc_base - index;
+	old_desc = (unsigned int)atomic_read(&cl->cur_desc);
+
+	/*
+	 * When raising Big/Prime frequency, raise dependent CCI/DSU L3 clock
+	 * and rail BEFORE raising Big/Prime PLL (non-nested lock order).
+	 */
+	if (!is_ll && desc < old_desc) {
+		atomic_set(&cl->cur_desc, (int)desc);
+		ret = ares_sync_cci(g_priv);
+		if (ret) {
+			atomic_set(&cl->cur_desc, (int)old_desc);
+			return ret;
+		}
+		raised_cci = true;
+	}
 
 	mutex_lock(&rail->lock);
 	cur_khz = ares_pll_get_khz(g_priv->apmixed, cl->pll_offsets[0]);
@@ -627,11 +686,11 @@ static int ares_cpufreq_target_index(struct cpufreq_policy *policy,
 	}
 
 	if (is_ll) {
-		unsigned int ll_prog = ares_freq_matches(opp->freq_khz, cur_khz) ?
-				       0 : opp->freq_khz;
-		unsigned int cci_prog = ares_freq_matches(cci_opp->freq_khz,
-							  g_priv->cci_cur_khz) ?
-					0 : cci_opp->freq_khz;
+		const struct ares_opp *ll_prog = ares_freq_matches(opp->freq_khz, cur_khz) ?
+						 NULL : opp;
+		const struct ares_opp *cci_prog = ares_freq_matches(cci_opp->freq_khz,
+								    g_priv->cci_cur_khz) ?
+						  NULL : cci_opp;
 
 		if (ll_prog || cci_prog)
 			ares_pll_set_pair(g_priv->apmixed,
@@ -643,30 +702,39 @@ static int ares_cpufreq_target_index(struct cpufreq_policy *policy,
 		}
 		g_priv->cci_req_uv = cci_opp->vproc_uv;
 	} else if (!ares_freq_matches(opp->freq_khz, cur_khz)) {
-		ares_pll_set_khz(g_priv->apmixed, cl->pll_offsets, cl->nr_plls,
-				 opp->freq_khz);
+		ares_pll_set_opp(g_priv->apmixed, cl->pll_offsets, cl->nr_plls,
+				 opp);
 	}
 
 	cl->req_uv = opp->vproc_uv;
 	atomic_set(&cl->cur_desc, (int)desc);
 	cl->transitions++;
+	pll_committed = true;
 
 	/* Lower voltage AFTER lowering frequency (if peer allows). */
 	if (new_rail_uv < cur_vproc) {
-		ret = ares_set_rail_volt(g_priv, rail, new_rail_uv);
-		if (ret)
+		int volt_ret = ares_set_rail_volt(g_priv, rail, new_rail_uv);
+
+		if (volt_ret) {
 			dev_err_ratelimited(g_priv->dev,
 					    "%s: lower %s to %d uV failed: %d\n",
 					    cl->name, rail->name,
-					    new_rail_uv, ret);
+					    new_rail_uv, volt_ret);
+			ares_refresh_rail_cache(rail);
+			ret = volt_ret;
+		}
 	}
 
 out:
 	mutex_unlock(&rail->lock);
 
-	/* Keep CCI/DSU L3 clock coupled to Big/Prime cluster activity. */
-	if (!ret && !is_ll)
+	if (ret && raised_cci && !pll_committed) {
+		atomic_set(&cl->cur_desc, (int)old_desc);
 		ares_sync_cci(g_priv);
+	} else if (!is_ll && !raised_cci && (pll_committed || !ret)) {
+		/* Lower dependent CCI/DSU L3 clock AFTER lowering Big/Prime. */
+		ares_sync_cci(g_priv);
+	}
 	return ret;
 }
 
@@ -925,7 +993,7 @@ static int ares_cpufreq_probe(struct platform_device *pdev)
 	ret = ares_init_cluster(&pdev->dev, priv, &priv->ll, &priv->ll_rail,
 				"little",
 				ares_ll_opps, ARRAY_SIZE(ares_ll_opps),
-				15, 100, 1500,
+				15, 100, 10000,
 				ares_ll_plls, ARRAY_SIZE(ares_ll_plls));
 	if (ret)
 		goto err_rails;
@@ -933,7 +1001,7 @@ static int ares_cpufreq_probe(struct platform_device *pdev)
 	ret = ares_init_cluster(&pdev->dev, priv, &priv->big, &priv->bp_rail,
 				"big",
 				ares_big_opps, ARRAY_SIZE(ares_big_opps),
-				14, 380, 500,
+				14, 380, 8000,
 				ares_big_plls, ARRAY_SIZE(ares_big_plls));
 	if (ret)
 		goto err_rails;
@@ -941,13 +1009,23 @@ static int ares_cpufreq_probe(struct platform_device *pdev)
 	ret = ares_init_cluster(&pdev->dev, priv, &priv->prime, &priv->bp_rail,
 				"prime",
 				ares_prime_opps, ARRAY_SIZE(ares_prime_opps),
-				15, 430, 500,
+				15, 430, 8000,
 				ares_prime_plls, ARRAY_SIZE(ares_prime_plls));
 	if (ret)
 		goto err_rails;
 
 	priv->cci_cur_khz = ares_pll_get_khz(priv->apmixed, CCIPLL_CON1);
-	priv->cci_req_uv = priv->ll.req_uv;
+	{
+		unsigned int ci;
+
+		priv->cci_req_uv = ares_cci_opps[0].vproc_uv;
+		for (ci = ARRAY_SIZE(ares_cci_opps); ci > 0; ci--) {
+			if (ares_cci_opps[ci - 1].freq_khz >= priv->cci_cur_khz) {
+				priv->cci_req_uv = ares_cci_opps[ci - 1].vproc_uv;
+				break;
+			}
+		}
+	}
 	atomic_set(&priv->cci_perf_mode, 0);
 
 	dev_info(&pdev->dev,

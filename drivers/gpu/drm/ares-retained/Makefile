@@ -1,2 +1,2 @@
-# The shared prepared tree is read only; use the private O= build below.
-obj-m := ares_lk_drm.o
+# SPDX-License-Identifier: GPL-2.0-only
+obj-$(CONFIG_DRM_ARES_RETAINED) += ares_lk_drm.o
