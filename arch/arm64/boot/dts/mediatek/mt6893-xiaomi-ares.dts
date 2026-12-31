@@ -1,36 +1,51 @@
-// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Xiaomi Redmi K40 Gaming (ares / MediaTek MT6893) Board Device Tree.
+ *
+ * Single source of truth for the mainline 6.18 Ares release DTB
+ * (built via `make mediatek/mt6893-xiaomi-ares.dtb` with symbols `-@`).
+ *
+ * Active hardware subsystems (base SoC/board tree + board overrides below):
+ * - Display: retained 1080x2400 60/120 Hz DSC CMD AMOLED (ares_framebuffer)
+ * - Display power safety: wl2866d1_dvdd2 regulator-always-on + regulator-boot-on
+ * - GPU: Mali-G77 MC9 (panfrost) 350..836 MHz @ 750 mV + 6-state thermal cooling
+ * - DVFSRC: MT6893 VCORE/DDR scaling (575mV/800MT/s off, 725mV/3733MT/s on)
+ * - CPUFreq & Thermal: per-cluster cpufreq_cooling (cpu0/4/7), 85C passive / 95C critical LVTS
+ * - Power/FastCharge/Type-C: MT6360 (14.5V OVP, TCPC), ET7480, XMUSB350, dual BQ2597x, BQ27Z561
+ * - Connectivity/Audio/Peripherals: MD1 5G NR_SA (CCCI), Wi-Fi 6 / BT (conninfra),
+ *   dual CS35L41 SmartPA, AW8697 haptics, ST21NFC, IRTX, AW2028 RGB, MT6779 keypad,
+ *   FocalTech FT3658U touch, Goodix FP, Xiaomi mechanical game triggers
+ */
 /dts-v1/;
 
-#include "mt6893.dtsi"
+#include "mt6893-ares-base.dtsi"
 
-/ {
-	model = "Xiaomi Redmi K40 Gaming";
-	compatible = "xiaomi,ares", "mediatek,mt6893";
-
-	aliases {
-		serial0 = &uart0;
-	};
-
-	chosen {
-		stdout-path = "serial0:921600n1";
-	};
-
-	reserved-memory {
-		#address-cells = <2>;
-		#size-cells = <2>;
-		ranges;
-
-		ramoops@48090000 {
-			compatible = "ramoops";
-			reg = <0 0x48090000 0 0xe0000>;
-			record-size = <0x10000>;
-			console-size = <0x40000>;
-			pmsg-size = <0x10000>;
-			no-map;
-		};
-	};
+/* Retained LK display handoff (60/120 Hz dynamic VRR + atomic scanout) */
+&ares_framebuffer {
+	compatible = "xiaomi,ares-retained-display";
 };
 
-&uart0 {
-	status = "okay";
+/*
+ * Hardware safety invariant: keep WL2866D1 DVDD2 always powered so the panel
+ * logic rail is never cut unexpectedly during regulator unused cleanup.
+ */
+&wl2866d1_dvdd2 {
+	regulator-always-on;
+	regulator-boot-on;
+};
+
+/* Expose all 6 Mali-G77 OPP cooling states (836 -> 350 MHz); keep 95C critical untouched. */
+&soc_gpu0_cooling_gpu {
+	cooling-device = <&mali 0 0xffffffff>;
+};
+
+&soc_gpu1_cooling_gpu {
+	cooling-device = <&mali 0 0xffffffff>;
+};
+
+/ {
+	ares-cpu-thermal {
+		compatible = "xiaomi,ares-cpu-idle-cooling";
+		#cooling-cells = <2>;
+	};
 };

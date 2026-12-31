@@ -115,4 +115,7 @@ DTC_FLAGS_mt7988a-bananapi-bpi-r4 := -@
 DTC_FLAGS_mt7988a-bananapi-bpi-r4-2g5 := -@
 DTC_FLAGS_mt8395-radxa-nio-12l := -@
 
+# Keep vendor SPI node names (1101d000.spi6 SELinux genfscon) and 2-cell
+# md1_sim1_hot_plug_eint interrupts (ares-ccci port_rpc ABI) untouched.
+DTC_FLAGS_mt6893-xiaomi-ares := -s -@ -p 8192 -Wno-spi_bus_bridge -Wno-interrupts_property
 dtb-$(CONFIG_ARCH_MEDIATEK) += mt6893-xiaomi-ares.dtb
