@@ -226,13 +226,13 @@
 
 		soc-cpu7 {
 			thermal-sensors = <&therm_ctrl_1100b000 7>;
-			polling-delay-passive = <0x1f4>;
+			polling-delay-passive = <0xc8>;
 			polling-delay = <0x1f4>;
 
 			cooling-maps {
 
 				cpu {
-					cooling-device = <&cpu7 0 0xffffffff>;
+					cooling-device = <&cpu0 0 0xe>;
 					trip = <&thermal_zones_soc_cpu7_trips_passive>;
 				};
 			};
@@ -248,20 +248,20 @@
 				thermal_zones_soc_cpu7_trips_passive: passive {
 					type = "passive";
 					hysteresis = <0xbb8>;
-					temperature = <0x14c08>;
+					temperature = <0x13880>;
 				};
 			};
 		};
 
 		soc-cpu6 {
 			thermal-sensors = <&therm_ctrl_1100b000 6>;
-			polling-delay-passive = <0x1f4>;
+			polling-delay-passive = <0xc8>;
 			polling-delay = <0x1f4>;
 
 			cooling-maps {
 
 				cpu {
-					cooling-device = <&cpu4 0 0xffffffff>;
+					cooling-device = <&cpu0 0 0xe>;
 					trip = <&thermal_zones_soc_cpu6_trips_passive>;
 				};
 			};
@@ -277,20 +277,20 @@
 				thermal_zones_soc_cpu6_trips_passive: passive {
 					type = "passive";
 					hysteresis = <0xbb8>;
-					temperature = <0x14c08>;
+					temperature = <0x13880>;
 				};
 			};
 		};
 
 		soc-cpu5 {
 			thermal-sensors = <&therm_ctrl_1100b000 5>;
-			polling-delay-passive = <0x1f4>;
+			polling-delay-passive = <0xc8>;
 			polling-delay = <0x1f4>;
 
 			cooling-maps {
 
 				cpu {
-					cooling-device = <&cpu4 0 0xffffffff>;
+					cooling-device = <&cpu0 0 0xe>;
 					trip = <&thermal_zones_soc_cpu5_trips_passive>;
 				};
 			};
@@ -306,20 +306,20 @@
 				thermal_zones_soc_cpu5_trips_passive: passive {
 					type = "passive";
 					hysteresis = <0xbb8>;
-					temperature = <0x14c08>;
+					temperature = <0x13880>;
 				};
 			};
 		};
 
 		soc-cpu4 {
 			thermal-sensors = <&therm_ctrl_1100b000 4>;
-			polling-delay-passive = <0x1f4>;
+			polling-delay-passive = <0xc8>;
 			polling-delay = <0x1f4>;
 
 			cooling-maps {
 
 				cpu {
-					cooling-device = <&cpu4 0 0xffffffff>;
+					cooling-device = <&cpu0 0 0xe>;
 					trip = <&thermal_zones_soc_cpu4_trips_passive>;
 				};
 			};
@@ -335,20 +335,20 @@
 				thermal_zones_soc_cpu4_trips_passive: passive {
 					type = "passive";
 					hysteresis = <0xbb8>;
-					temperature = <0x14c08>;
+					temperature = <0x13880>;
 				};
 			};
 		};
 
 		soc-cpu3 {
 			thermal-sensors = <&therm_ctrl_1100b000 3>;
-			polling-delay-passive = <0x1f4>;
+			polling-delay-passive = <0x64>;
 			polling-delay = <0x1f4>;
 
 			cooling-maps {
 
 				cpu {
-					cooling-device = <&cpu0 0 0xe>;
+					cooling-device = <&cpu7 0 0xffffffff>, <&cpu4 0 0xffffffff>;
 					trip = <&thermal_zones_soc_cpu3_trips_passive>;
 				};
 			};
@@ -364,20 +364,20 @@
 				thermal_zones_soc_cpu3_trips_passive: passive {
 					type = "passive";
 					hysteresis = <0xbb8>;
-					temperature = <0x14c08>;
+					temperature = <0x130b0>;
 				};
 			};
 		};
 
 		soc-cpu2 {
 			thermal-sensors = <&therm_ctrl_1100b000 2>;
-			polling-delay-passive = <0x1f4>;
+			polling-delay-passive = <0x64>;
 			polling-delay = <0x1f4>;
 
 			cooling-maps {
 
 				cpu {
-					cooling-device = <&cpu0 0 0xe>;
+					cooling-device = <&cpu7 0 0xffffffff>, <&cpu4 0 0xffffffff>;
 					trip = <&thermal_zones_soc_cpu2_trips_passive>;
 				};
 			};
@@ -393,20 +393,20 @@
 				thermal_zones_soc_cpu2_trips_passive: passive {
 					type = "passive";
 					hysteresis = <0xbb8>;
-					temperature = <0x14c08>;
+					temperature = <0x130b0>;
 				};
 			};
 		};
 
 		soc-cpu1 {
 			thermal-sensors = <&therm_ctrl_1100b000 1>;
-			polling-delay-passive = <0x1f4>;
+			polling-delay-passive = <0x64>;
 			polling-delay = <0x1f4>;
 
 			cooling-maps {
 
 				cpu {
-					cooling-device = <&cpu0 0 0xe>;
+					cooling-device = <&cpu4 0 0xffffffff>, <&cpu7 0 0xffffffff>;
 					trip = <&thermal_zones_soc_cpu1_trips_passive>;
 				};
 			};
@@ -422,20 +422,20 @@
 				thermal_zones_soc_cpu1_trips_passive: passive {
 					type = "passive";
 					hysteresis = <0xbb8>;
-					temperature = <0x14c08>;
+					temperature = <0x130b0>;
 				};
 			};
 		};
 
 		soc-cpu0 {
 			thermal-sensors = <&therm_ctrl_1100b000 0>;
-			polling-delay-passive = <0x1f4>;
+			polling-delay-passive = <0x64>;
 			polling-delay = <0x1f4>;
 
 			cooling-maps {
 
 				cpu {
-					cooling-device = <&cpu0 0 0xe>;
+					cooling-device = <&cpu4 0 0xffffffff>, <&cpu7 0 0xffffffff>;
 					trip = <&thermal_zones_soc_cpu0_trips_passive>;
 				};
 			};
@@ -451,7 +451,7 @@
 				thermal_zones_soc_cpu0_trips_passive: passive {
 					type = "passive";
 					hysteresis = <0xbb8>;
-					temperature = <0x14c08>;
+					temperature = <0x130b0>;
 				};
 			};
 		};
