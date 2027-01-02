@@ -29,7 +29,7 @@
 				critical {
 					type = "critical";
 					hysteresis = <0x7d0>;
-					temperature = <0x17318>;
+					temperature = <117000>;
 				};
 
 				thermal_zones_soc_modem2_trips_passive: passive {
@@ -50,7 +50,7 @@
 				critical {
 					type = "critical";
 					hysteresis = <0x7d0>;
-					temperature = <0x17318>;
+					temperature = <117000>;
 				};
 
 				thermal_zones_soc_modem1_trips_passive: passive {
@@ -71,7 +71,7 @@
 				critical {
 					type = "critical";
 					hysteresis = <0x7d0>;
-					temperature = <0x17318>;
+					temperature = <117000>;
 				};
 
 				thermal_zones_soc_modem0_trips_passive: passive {
@@ -92,7 +92,7 @@
 				critical {
 					type = "critical";
 					hysteresis = <0x7d0>;
-					temperature = <0x17318>;
+					temperature = <117000>;
 				};
 
 				thermal_zones_soc_cam0_trips_passive: passive {
@@ -113,7 +113,7 @@
 				critical {
 					type = "critical";
 					hysteresis = <0x7d0>;
-					temperature = <0x17318>;
+					temperature = <117000>;
 				};
 
 				thermal_zones_soc_infra0_trips_passive: passive {
@@ -142,7 +142,7 @@
 				critical {
 					type = "critical";
 					hysteresis = <0x7d0>;
-					temperature = <0x17318>;
+					temperature = <117000>;
 				};
 
 				thermal_zones_soc_gpu1_trips_passive: passive {
@@ -171,7 +171,7 @@
 				critical {
 					type = "critical";
 					hysteresis = <0x7d0>;
-					temperature = <0x17318>;
+					temperature = <117000>;
 				};
 
 				thermal_zones_soc_gpu0_trips_passive: passive {
@@ -192,7 +192,7 @@
 				critical {
 					type = "critical";
 					hysteresis = <0x7d0>;
-					temperature = <0x17318>;
+					temperature = <117000>;
 				};
 
 				thermal_zones_soc_npu1_trips_passive: passive {
@@ -213,7 +213,7 @@
 				critical {
 					type = "critical";
 					hysteresis = <0x7d0>;
-					temperature = <0x17318>;
+					temperature = <117000>;
 				};
 
 				thermal_zones_soc_npu0_trips_passive: passive {
@@ -252,7 +252,7 @@
 				critical {
 					type = "critical";
 					hysteresis = <0x7d0>;
-					temperature = <0x17318>;
+					temperature = <117000>;
 				};
 
 				thermal_zones_soc_cpu7_trips_passive0: passive0 {
@@ -303,7 +303,7 @@
 				critical {
 					type = "critical";
 					hysteresis = <0x7d0>;
-					temperature = <0x17318>;
+					temperature = <117000>;
 				};
 
 				thermal_zones_soc_cpu6_trips_passive0: passive0 {
@@ -354,7 +354,7 @@
 				critical {
 					type = "critical";
 					hysteresis = <0x7d0>;
-					temperature = <0x17318>;
+					temperature = <117000>;
 				};
 
 				thermal_zones_soc_cpu5_trips_passive0: passive0 {
@@ -405,7 +405,7 @@
 				critical {
 					type = "critical";
 					hysteresis = <0x7d0>;
-					temperature = <0x17318>;
+					temperature = <117000>;
 				};
 
 				thermal_zones_soc_cpu4_trips_passive0: passive0 {
@@ -461,7 +461,7 @@
 				critical {
 					type = "critical";
 					hysteresis = <0x7d0>;
-					temperature = <0x17318>;
+					temperature = <117000>;
 				};
 
 				thermal_zones_soc_cpu3_trips_passive0: passive0 {
@@ -523,7 +523,7 @@
 				critical {
 					type = "critical";
 					hysteresis = <0x7d0>;
-					temperature = <0x17318>;
+					temperature = <117000>;
 				};
 
 				thermal_zones_soc_cpu2_trips_passive0: passive0 {
@@ -585,7 +585,7 @@
 				critical {
 					type = "critical";
 					hysteresis = <0x7d0>;
-					temperature = <0x17318>;
+					temperature = <117000>;
 				};
 
 				thermal_zones_soc_cpu1_trips_passive0: passive0 {
@@ -647,7 +647,7 @@
 				critical {
 					type = "critical";
 					hysteresis = <0x7d0>;
-					temperature = <0x17318>;
+					temperature = <117000>;
 				};
 
 				thermal_zones_soc_cpu0_trips_passive0: passive0 {
@@ -1245,84 +1245,84 @@
 			reg = <0x00>;
 			enable-method = "psci";
 			clock-frequency = <0x77359400>;
-			capacity-dmips-mhz = <0x186>;
+			capacity-dmips-mhz = <341>;
 			#cooling-cells = <0x02>;
 			cpu-idle-states = <&cpuoff_l &clusteroff_l>;
 		};
 
-		cpu1: cpu@1 {
+		cpu1: cpu@100 {
 			device_type = "cpu";
 			compatible = "arm,cortex-a55";
 			reg = <0x100>;
 			enable-method = "psci";
 			clock-frequency = <0x77359400>;
-			capacity-dmips-mhz = <0x186>;
+			capacity-dmips-mhz = <341>;
 			#cooling-cells = <0x02>;
 			cpu-idle-states = <&cpuoff_l &clusteroff_l>;
 		};
 
-		cpu2: cpu@2 {
+		cpu2: cpu@200 {
 			device_type = "cpu";
 			compatible = "arm,cortex-a55";
 			reg = <0x200>;
 			enable-method = "psci";
 			clock-frequency = <0x77359400>;
-			capacity-dmips-mhz = <0x186>;
+			capacity-dmips-mhz = <341>;
 			#cooling-cells = <0x02>;
 			cpu-idle-states = <&cpuoff_l &clusteroff_l>;
 		};
 
-		cpu3: cpu@3 {
+		cpu3: cpu@300 {
 			device_type = "cpu";
 			compatible = "arm,cortex-a55";
 			reg = <0x300>;
 			enable-method = "psci";
 			clock-frequency = <0x77359400>;
-			capacity-dmips-mhz = <0x186>;
+			capacity-dmips-mhz = <341>;
 			#cooling-cells = <0x02>;
 			cpu-idle-states = <&cpuoff_l &clusteroff_l>;
 		};
 
-		cpu4: cpu@100 {
+		cpu4: cpu@400 {
 			device_type = "cpu";
 			compatible = "arm,cortex-a78";
 			reg = <0x400>;
 			enable-method = "psci";
 			clock-frequency = <0x9af8da00>;
-			capacity-dmips-mhz = <0x400>;
+			capacity-dmips-mhz = <1011>;
 			#cooling-cells = <0x02>;
 			cpu-idle-states = <&cpuoff_b &clusteroff_b>;
 		};
 
-		cpu5: cpu@101 {
+		cpu5: cpu@500 {
 			device_type = "cpu";
 			compatible = "arm,cortex-a78";
 			reg = <0x500>;
 			enable-method = "psci";
 			clock-frequency = <0x9af8da00>;
-			capacity-dmips-mhz = <0x400>;
+			capacity-dmips-mhz = <1011>;
 			#cooling-cells = <0x02>;
 			cpu-idle-states = <&cpuoff_b &clusteroff_b>;
 		};
 
-		cpu6: cpu@102 {
+		cpu6: cpu@600 {
 			device_type = "cpu";
 			compatible = "arm,cortex-a78";
 			reg = <0x600>;
 			enable-method = "psci";
 			clock-frequency = <0x9af8da00>;
-			capacity-dmips-mhz = <0x400>;
+			capacity-dmips-mhz = <1011>;
 			#cooling-cells = <0x02>;
 			cpu-idle-states = <&cpuoff_b &clusteroff_b>;
 		};
 
-		cpu7: cpu@200 {
+		cpu7: cpu@700 {
 			device_type = "cpu";
 			compatible = "arm,cortex-a78";
 			reg = <0x700>;
 			enable-method = "psci";
 			clock-frequency = <0xb2d05e00>;
-			capacity-dmips-mhz = <0x400>;
+			capacity-dmips-mhz = <1024>;
 			#cooling-cells = <0x02>;
 			cpu-idle-states = <&cpuoff_b &clusteroff_b>;
 		};

@@ -34,7 +34,7 @@ static const unsigned int ares_cluster_cpus[ARES_NR_CLUSTERS] = { 0, 4, 7 };
  *   state 2 (80-84): 1625 / 1855 / 1998 MHz (~-48% power)
  *   state 3 (85-89): 1350 / 1451 / 1482 MHz (~-67% power)
  *   state 4 (90-94): 1000 / 1046 / 1108 MHz (~-80% power)
- * Hardware LVTS critical shutdown at 95C remains untouched.
+ * Official MT6893 LVTS critical shutdown at 117C (TZCPU_INITCFG_TRIP_0_TEMP).
  */
 static const s32 ares_max_khz[ARES_MAX_STATE + 1][ARES_NR_CLUSTERS] = {
 	{ FREQ_QOS_MAX_DEFAULT_VALUE, FREQ_QOS_MAX_DEFAULT_VALUE, FREQ_QOS_MAX_DEFAULT_VALUE },

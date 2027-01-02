@@ -69,65 +69,66 @@ struct ares_opp {
 	unsigned int freq_khz;
 	int vproc_uv;
 	u8 posdiv_sel; /* 0 = /1, 1 = /2, 2 = /4 (exact stock MT6893 30G26G table) */
+	u32 power_uw;  /* Silicon-measured dyn_pwr + lkg_pwr (mtk_unified_power_data_mt6893.h) */
 };
 
-/* Official MT6893 Little (A55) OPP table (ascending: index 0..15 -> MTK desc 15..0) */
+/* Official MT6893 Little (A55) OPP + upower_tbl_l_30G26G table (ascending 0..15) */
 static const struct ares_opp ares_ll_opps[] = {
-	{  500000,  650000, 2 },
-	{  600000,  650000, 2 },
-	{  675000,  668750, 2 },
-	{  750000,  687500, 1 },
-	{  850000,  712500, 1 },
-	{  925000,  731250, 1 },
-	{ 1000000,  750000, 1 },
-	{ 1075000,  768750, 1 },
-	{ 1250000,  812500, 1 },
-	{ 1350000,  837500, 1 },
-	{ 1450000,  862500, 1 },
-	{ 1525000,  881250, 1 },
-	{ 1625000,  906250, 0 },
-	{ 1725000,  931250, 0 },
-	{ 1800000,  950000, 0 },
-	{ 2000000, 1000000, 0 },
+	{  500000,  650000, 2,   38118 },
+	{  600000,  650000, 2,   41115 },
+	{  675000,  668750, 2,   45692 },
+	{  750000,  687500, 1,   50570 },
+	{  850000,  712500, 1,   57661 },
+	{  925000,  731250, 1,   63434 },
+	{ 1000000,  750000, 1,   69547 },
+	{ 1075000,  768750, 1,   76025 },
+	{ 1250000,  812500, 1,   91716 },
+	{ 1350000,  837500, 1,  101501 },
+	{ 1450000,  862500, 1,  111894 },
+	{ 1525000,  881250, 1,  119982 },
+	{ 1625000,  906250, 0,  130858 },
+	{ 1725000,  931250, 0,  142301 },
+	{ 1800000,  950000, 0,  151083 },
+	{ 2000000, 1000000, 0,  176025 },
 };
 
-/* Official MT6893 30G26G Big (A78 CPU 4..6) OPP table (index 0..14 -> MTK desc 14..0) */
+/* Official MT6893 30G26G Big (A78 CPU 4..6) OPP + upower_tbl_bl_30G26G table (0..14) */
 static const struct ares_opp ares_big_opps[] = {
-	{  700000,  668750, 2 },
-	{  902000,  700000, 1 },
-	{ 1046000,  725000, 1 },
-	{ 1162000,  750000, 1 },
-	{ 1335000,  787500, 1 },
-	{ 1451000,  812500, 1 },
-	{ 1537000,  831250, 1 },
-	{ 1624000,  843750, 0 },
-	{ 1740000,  868750, 0 },
-	{ 1855000,  893750, 0 },
-	{ 1985000,  925000, 0 },
-	{ 2200000,  968750, 0 },
-	{ 2354000, 1006250, 0 },
-	{ 2507000, 1031250, 0 },
-	{ 2600000, 1050000, 0 },
+	{  700000,  668750, 2,  257401 },
+	{  902000,  700000, 1,  325630 },
+	{ 1046000,  725000, 1,  378921 },
+	{ 1162000,  750000, 1,  423826 },
+	{ 1335000,  787500, 1,  495497 },
+	{ 1451000,  812500, 1,  545582 },
+	{ 1537000,  831250, 1,  584127 },
+	{ 1624000,  843750, 0,  614234 },
+	{ 1740000,  868750, 0,  667567 },
+	{ 1855000,  893750, 0,  732207 },
+	{ 1985000,  925000, 0,  803979 },
+	{ 2200000,  968750, 0,  947693 },
+	{ 2354000, 1006250, 0, 1048441 },
+	{ 2507000, 1031250, 0, 1155324 },
+	{ 2600000, 1050000, 0, 1221489 },
 };
 
-/* Official MT6893 30G26G Prime (A78 CPU 7) OPP table (index 0..15 -> MTK desc 15..0) */
+/* Official MT6893 30G26G Prime (A78 CPU 7) OPP + upower_tbl_b_30G26G table (0..15) */
 static const struct ares_opp ares_prime_opps[] = {
-	{  659000,  650000, 2 },
-	{  921000,  693750, 1 },
-	{ 1108000,  725000, 1 },
-	{ 1258000,  750000, 1 },
-	{ 1370000,  768750, 1 },
-	{ 1482000,  787500, 1 },
-	{ 1632000,  812500, 0 },
-	{ 1820000,  843750, 0 },
-	{ 1998000,  875000, 0 },
-	{ 2141000,  900000, 0 },
-	{ 2284000,  925000, 0 },
-	{ 2463000,  956250, 0 },
-	{ 2600000,  981250, 0 },
-	{ 2713000, 1000000, 0 },
-	{ 2892000, 1031250, 0 },
-	{ 3000000, 1050000, 0 },
+	{  659000,  650000, 2,  350620 },
+	{  921000,  693750, 1,  460048 },
+	{ 1108000,  725000, 1,  545567 },
+	{ 1258000,  750000, 1,  617581 },
+	{ 1370000,  768750, 1,  674150 },
+	{ 1482000,  787500, 1,  731973 },
+	{ 1632000,  812500, 0,  811603 },
+	{ 1820000,  843750, 0,  914143 },
+	{ 1998000,  875000, 0, 1025156 },
+	{ 2141000,  900000, 0, 1116694 },
+	{ 2284000,  925000, 0, 1211703 },
+	{ 2463000,  956250, 0, 1332705 },
+	{ 2600000,  981250, 0, 1430891 },
+	{ 2713000, 1000000, 0, 1502574 },
+	{ 2892000, 1031250, 0, 1621989 },
+	{ 3000000, 1050000, 0, 1692304 },
 };
 
 /*
@@ -746,11 +747,15 @@ static int ares_em_get_power(struct device *dev, unsigned long *power,
 
 	for (i = 0; i < cl->nr_opps; i++) {
 		if (cl->opps[i].freq_khz > *freq) {
-			u64 v_mv = (u64)cl->opps[i].vproc_uv / 1000ULL;
-			u64 f_mhz = (u64)cl->opps[i].freq_khz / 1000ULL;
-			u64 p_uw = div_u64((u64)cl->dyn_power_coeff * v_mv * v_mv * f_mhz,
-					   1000000ULL);
+			u64 p_uw = cl->opps[i].power_uw;
 
+			if (!p_uw) {
+				u64 v_mv = (u64)cl->opps[i].vproc_uv / 1000ULL;
+				u64 f_mhz = (u64)cl->opps[i].freq_khz / 1000ULL;
+
+				p_uw = div_u64((u64)cl->dyn_power_coeff * v_mv * v_mv * f_mhz,
+					       1000000ULL);
+			}
 			*freq = cl->opps[i].freq_khz;
 			*power = max_t(unsigned long, (unsigned long)p_uw, 1UL);
 			return 0;
@@ -993,7 +998,7 @@ static int ares_cpufreq_probe(struct platform_device *pdev)
 	ret = ares_init_cluster(&pdev->dev, priv, &priv->ll, &priv->ll_rail,
 				"little",
 				ares_ll_opps, ARRAY_SIZE(ares_ll_opps),
-				15, 100, 10000,
+				15, 100, 3000,
 				ares_ll_plls, ARRAY_SIZE(ares_ll_plls));
 	if (ret)
 		goto err_rails;
@@ -1001,7 +1006,7 @@ static int ares_cpufreq_probe(struct platform_device *pdev)
 	ret = ares_init_cluster(&pdev->dev, priv, &priv->big, &priv->bp_rail,
 				"big",
 				ares_big_opps, ARRAY_SIZE(ares_big_opps),
-				14, 380, 8000,
+				14, 380, 2000,
 				ares_big_plls, ARRAY_SIZE(ares_big_plls));
 	if (ret)
 		goto err_rails;
@@ -1009,7 +1014,7 @@ static int ares_cpufreq_probe(struct platform_device *pdev)
 	ret = ares_init_cluster(&pdev->dev, priv, &priv->prime, &priv->bp_rail,
 				"prime",
 				ares_prime_opps, ARRAY_SIZE(ares_prime_opps),
-				15, 430, 8000,
+				15, 430, 2000,
 				ares_prime_plls, ARRAY_SIZE(ares_prime_plls));
 	if (ret)
 		goto err_rails;

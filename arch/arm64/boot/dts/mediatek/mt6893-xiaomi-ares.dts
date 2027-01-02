@@ -10,7 +10,7 @@
  * - Display power safety: wl2866d1_dvdd2 regulator-always-on + regulator-boot-on
  * - GPU: Mali-G77 MC9 (panfrost) 350..836 MHz @ 750 mV + 6-state thermal cooling
  * - DVFSRC: MT6893 VCORE/DDR scaling (575mV/800MT/s off, 725mV/3733MT/s on)
- * - CPUFreq & Thermal: per-cluster cpufreq_cooling (cpu0/4/7), 85C passive / 95C critical LVTS
+ * - CPUFreq & Thermal: per-cluster cpufreq_cooling (cpu0/4/7), 68-83C passive / 117C critical LVTS
  * - Power/FastCharge/Type-C: MT6360 (14.5V OVP, TCPC), ET7480, XMUSB350, dual BQ2597x, BQ27Z561
  * - Connectivity/Audio/Peripherals: MD1 5G NR_SA (CCCI), Wi-Fi 6 / BT (conninfra),
  *   dual CS35L41 SmartPA, AW8697 haptics, ST21NFC, IRTX, AW2028 RGB, MT6779 keypad,
@@ -46,7 +46,7 @@
 /*
  * Multi-stage CPU thermal cooling:
  * - per-cluster cpufreq_cooling (cpu0/4/7) + ares_cpu_cooling (states 0..4)
- * - stepped passive trips at 68/74/79/83 C (A78) and 72/78/83 C (A55), 95 C critical LVTS
+ * - stepped passive trips at 68/74/79/83 C (A78) and 72/78/83 C (A55), 117 C critical LVTS
  */
 / {
 	ares_cpu_cooling: ares-cpu-thermal {
