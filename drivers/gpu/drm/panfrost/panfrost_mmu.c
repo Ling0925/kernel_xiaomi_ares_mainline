@@ -742,8 +742,11 @@ struct panfrost_mmu *panfrost_mmu_ctx_create(struct panfrost_device *pfdev)
 	mmu->pfdev = pfdev;
 	spin_lock_init(&mmu->mm_lock);
 
-	/* 4G enough for now. can be 48-bit */
-	drm_mm_init(&mmu->mm, SZ_32M >> PAGE_SHIFT, (SZ_4G - SZ_32M) >> PAGE_SHIFT);
+	/* Expand GPU VA to 64G on >=36-bit MMUs (Mali-G77 has 48-bit VA) so
+	 * large Vulkan workloads don't hit drm_mm -ENOSPC at 4G.
+	 * panfrost_drm_mm_color_adjust keeps executable BOs within 4G segments. */
+	drm_mm_init(&mmu->mm, SZ_32M >> PAGE_SHIFT,
+		    (((va_bits >= 36) ? (1ULL << 36) : SZ_4G) - SZ_32M) >> PAGE_SHIFT);
 	mmu->mm.color_adjust = panfrost_drm_mm_color_adjust;
 
 	INIT_LIST_HEAD(&mmu->list);
