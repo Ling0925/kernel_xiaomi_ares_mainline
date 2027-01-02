@@ -547,19 +547,27 @@ static vm_fault_t drm_gem_shmem_fault(struct vm_fault *vmf)
 	struct page *page;
 	pgoff_t page_offset;
 
-	/* We don't use vmf->pgoff since that has the fake offset */
-	page_offset = (vmf->address - vma->vm_start) >> PAGE_SHIFT;
-
 	dma_resv_lock(shmem->base.resv, NULL);
 
-	if (page_offset >= num_pages ||
-	    drm_WARN_ON_ONCE(obj->dev, !shmem->pages) ||
-	    shmem->madv < 0) {
+	if (shmem->madv < 0) {
 		ret = VM_FAULT_SIGBUS;
 	} else {
-		page = shmem->pages[page_offset];
+		/*
+		 * Account for non-zero dma-buf mmap offsets (and split VMAs)
+		 * while stripping the DRM fake mmap offset added by
+		 * drm_gem_mmap() / drm_gem_prime_mmap().
+		 */
+		page_offset = ((vmf->address - vma->vm_start) >> PAGE_SHIFT) +
+			      vma->vm_pgoff - drm_vma_node_start(&obj->vma_node);
 
-		ret = vmf_insert_pfn(vma, vmf->address, page_to_pfn(page));
+		if (page_offset >= num_pages ||
+		    drm_WARN_ON_ONCE(obj->dev, !shmem->pages)) {
+			ret = VM_FAULT_SIGBUS;
+		} else {
+			page = shmem->pages[page_offset];
+
+			ret = vmf_insert_pfn(vma, vmf->address, page_to_pfn(page));
+		}
 	}
 
 	dma_resv_unlock(shmem->base.resv);
