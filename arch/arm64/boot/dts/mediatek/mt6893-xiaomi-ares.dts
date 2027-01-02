@@ -43,8 +43,13 @@
 	cooling-device = <&mali 0 0xffffffff>;
 };
 
+/*
+ * Multi-stage CPU thermal cooling:
+ * - per-cluster cpufreq_cooling (cpu0/4/7) + ares_cpu_cooling (states 0..4)
+ * - stepped passive trips at 68/74/79/83 C (A78) and 72/78/83 C (A55), 95 C critical LVTS
+ */
 / {
-	ares-cpu-thermal {
+	ares_cpu_cooling: ares-cpu-thermal {
 		compatible = "xiaomi,ares-cpu-idle-cooling";
 		#cooling-cells = <2>;
 	};
